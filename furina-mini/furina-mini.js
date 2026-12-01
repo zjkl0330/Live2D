@@ -56,6 +56,11 @@
     '  float br = uBreath - 1.0;',
     '  p.x *= 1.0 + br * 1.5 * chest;',
     '  p.y += br * 0.55 * (0.35 + 0.65 * chest);',
+    // 肩线随呼吸横向微开（吸气耸肩）。只作用在颈下 0.34~0.06 的窄带，
+    // 绕中线缩放 → 位移连续，肩与躯干之间不会被拉开。
+    '  float shoulder = smoothstep(uNeck.x - 0.34, uNeck.x - 0.20, aPos.y)',
+    '                 * (1.0 - smoothstep(uNeck.x - 0.18, uNeck.x - 0.06, aPos.y));',
+    '  p.x *= 1.0 + br * 0.9 * shoulder;',
     // 呼吸相位 -1..1（idle 关闭时 uBreath 恒 1 → 相位恒 0）
     '  float bph = clamp(br / 0.007, -1.0, 1.0);',
     // 眼球看向：必须在头部倾转「之前」做——眼球是在眼眶里转，眼眶随头转。
@@ -72,10 +77,27 @@
     '  float s = sin(a), c = cos(a);',
     '  vec2 d = vec2(p.x, p.y - neckY);',
     '  p = vec2(d.x * c - d.y * s, neckY + d.x * s + d.y * c);',
-    // 发丝摆动：越靠上越明显
-    '  float lag = sin(uTime * 1.7 - aPos.y * 2.6) * 0.5 + sin(uTime * 0.9 + aPos.x * 3.1) * 0.5;',
-    '  p.x += lag * uSway.x * (0.35 + 0.65 * w) * (0.5 + 0.5 * abs(p.x));',
-    '  p.y += lag * uSway.y * 0.4;',
+    // 发丝摆动：低频整体摆 + 沿发丝走向的中频 + 沿 x 的高频细颤。
+    // 高频项是「一缕一缕」错动的来源：波长 ~0.13（≈36 个顶点），采样足够不会走样；
+    // 全部由 sin 求值，位移场处处连续，同一顶点无论被几个图层引用都拿到同一位移，撕不开。
+    '  float hx = aPos.x - uCenter.x;',
+    '  float hb = sin(hx * 9.0 + 0.5) * 0.6 + sin(hx * 3.1 - 1.2) * 0.4;',
+    '  float lag = sin(uTime * 1.55 - aPos.y * 2.6 + hb * 2.2) * 0.42',
+    '            + sin(uTime * 0.63 + 1.3 + hx * 2.4) * 0.18',
+    '            + sin(uTime * 2.70 - aPos.y * 5.6 + hx * 34.0) * 0.22;',
+    // 发梢增益：离发根越远（越靠下）摆幅越大 —— 头发有质量，发尾才是甩得最狠的地方
+    '  float tip = 1.0 - smoothstep(uSkirt.x, uNeck.x, aPos.y);',
+    // 发丝区：两侧（|x-cx| 大）从耳侧一路垂到胸口的那一片 —— 正是长发所在。
+    // 中轴（脸、领结、胸针）不动，上下各有渐变收口，所以位移场处处连续；
+    // 同一位置的顶点必然拿到同一位移，头发被拆成多少碎层都不会被撕开。
+    // 手臂图层（aArm=1，包含被误判成手臂的袖片）整体排除。
+    '  float hz = smoothstep(0.055, 0.105, abs(hx))',
+    '           * (1.0 - smoothstep(0.26, 0.36, abs(hx)))',
+    '           * (1.0 - smoothstep(uNeck.x + 0.10, uNeck.x + 0.34, aPos.y))',
+    '           * smoothstep(uNeck.x - 0.40, uNeck.x - 0.24, aPos.y);',
+    '  float hAmp = (0.30 + 0.70 * w) * (0.50 + 0.70 * tip) + 1.15 * hz;',
+    '  p.x += lag * uSway.x * hAmp * (0.55 + 0.45 * abs(p.x));',
+    '  p.y += lag * uSway.y * 0.45 * hAmp;',
     // 裙摆飘动：只作用在腰线以下的「裙幅」上。
     // 腿在中间（|x-中线| < 1.3×halfW）完全不动；裙幅/大衣下摆在两侧才飘，
     // 并且只对裙摆下摆以上的中带做渐隐（大衣垂摆延伸更低，不受下摆限制）。
@@ -84,11 +106,15 @@
     '  float drape = smoothstep(1.30, 1.90, sideF);',
     '  float hem = mix(smoothstep(uSkirt.y - 0.045, uSkirt.y + 0.025, aPos.y), 1.0, drape);',
     '  float sk = skY * hem * drape;',
-    '  float ph = uTime * 1.35;',
-    '  float s1 = sin(ph - aPos.y * 7.0 + aPos.x * 2.0);',
-    '  float s2 = sin(ph * 0.53 + 2.1 - aPos.y * 3.5);',
-    '  p.x += (s1 * 0.72 + s2 * 0.28) * uSkirtAmp.x * sk;',
-    '  p.y += sin(ph - aPos.y * 7.0 + 2.2) * uSkirtAmp.y * sk;',
+    // 裙摆：三层波 + 左右相位差。整片裙幅不再像一块硬板同步平移，
+    // 而是左摆右收，边缘才有一层层荡开的布料感。
+    '  float side = aPos.x - uCenter.x;',
+    '  float ph = uTime * 1.28;',
+    '  float s1 = sin(ph - aPos.y * 6.2 + side * 3.2);',
+    '  float s2 = sin(ph * 0.47 + 2.1 - aPos.y * 3.0 + side * 1.1);',
+    '  float s3 = sin(uTime * 0.31 + 0.8 + side * 0.8);',
+    '  p.x += (s1 * 0.58 + s2 * 0.27 + s3 * 0.15) * uSkirtAmp.x * sk;',
+    '  p.y += sin(ph - aPos.y * 6.2 + 2.2 + side * 3.2) * uSkirtAmp.y * sk;',
     // 裙尾随呼吸轻摆：吸气（bph>0）向观众左侧偏，呼气回来
     '  p.x += bph * 0.012 * sk;',
     // 手臂：待机摆动 = 整只手臂绕肩关节的小角度旋转（不是整体平移）。
@@ -164,8 +190,8 @@
     '  float w = aW;',
     '  float a = uTilt * w;',
     '  float s = sin(a), c = cos(a);',
-    '  vec2 d = vec2(p.x, p.y - (uNeck.y - uCenter.y) * uScale);',
-    '  p = vec2(d.x * c - d.y * s, (uNeck.y - uCenter.y) * uScale + d.x * s + d.y * c);',
+    '  vec2 d = vec2(p.x, p.y - (uNeck.x - uCenter.y) * uScale);',
+    '  p = vec2(d.x * c - d.y * s, (uNeck.x - uCenter.y) * uScale + d.x * s + d.y * c);',
     // 鼠标跟随（与 full 版一致：身体 6%）
     '  p += uOff * (0.06 + 0.94 * w);',
     '  gl_Position = vec4(p, 0.0, 1.0);',
@@ -1622,11 +1648,24 @@
     gl.uniform2f(u.uNeck, b.neck, b.neckTop);
     gl.uniform2f(u.uOff, this.cur.x * 0.010 + nm.offX, -this.cur.y * 0.012 + nm.offY);
     /* 眼球看向：在头部局部坐标系里生效（shader 中位于 tilt 之前），随头一起转 */
-    gl.uniform2f(u.uGaze, this.cur.x * 0.85, -this.cur.y * 0.62);
+    /* 微扫视（micro-saccade）：空闲时每 2.7 秒视线小幅跳一次，前 12% 快速移动、其余静止。
+       人眼静息时本来就不停微跳，没有这一层，眼珠会像玻璃珠一样死盯一个点。
+       幅度 ≈ ±2px，只在 idle 时叠加，鼠标跟随优先级更高、直接盖在上面。 */
+    var gzX = this.cur.x * 0.85, gzY = -this.cur.y * 0.62;
+    if (idle) {
+      var si = Math.floor(time / 2.7), sf = (time - si * 2.7) / 2.7;
+      var se = sf < 0.12 ? sf / 0.12 : 1;
+      se = se * se * (3 - 2 * se);
+      var r1 = Math.sin(si * 12.9898) * 43758.5453; r1 -= Math.floor(r1);
+      var r2 = Math.sin(si * 78.233 + 1.7) * 43758.5453; r2 -= Math.floor(r2);
+      gzX += (r1 - 0.5) * 0.90 * se;
+      gzY += (r2 - 0.5) * 0.60 * se;
+    }
+    gl.uniform2f(u.uGaze, gzX, gzY);
     gl.uniform4f(u.uEye, b.eyeX0, b.eyeY0, b.eyeX1, b.eyeY1);
-    gl.uniform2f(u.uSway, idle ? 0.006 : 0, idle ? 0.0026 : 0);
+    gl.uniform2f(u.uSway, idle ? 0.027 : 0, idle ? 0.0052 : 0);
     gl.uniform2f(u.uSkirt, b.skirtTop, b.skirtBottom);
-    gl.uniform2f(u.uSkirtAmp, idle ? 0.095 : 0, idle ? 0.016 : 0);
+    gl.uniform2f(u.uSkirtAmp, idle ? 0.105 : 0, idle ? 0.017 : 0);
     gl.uniform2f(u.uHalf, b.halfW, 1);
     if (this.ahoBox && this.ahoPivot) {
       var aA = this.cv.height / this.cv.width;
@@ -1691,7 +1730,7 @@
        边缘视线时眼睛的掩码几何被裁，局部缺块 */
     var tiltV = -this.cur.x * 0.245 + nm.tilt;
     var offVX = this.cur.x * 0.010 + nm.offX, offVY = -this.cur.y * 0.012 + nm.offY;
-    var swayVX = idle ? 0.006 : 0;
+    var swayVX = idle ? 0.027 : 0;
     var bodyV = this.bodyA || 0, brV = breath - 1;
     var RB = this.runBox, VBX = this.runVisBox;
     function ssN(e0, e1, x) {
@@ -1715,7 +1754,9 @@
       var neckY = (b.neck - b.cy) * SC;      // 与 shader 一致：轴在颈根
       dx = px; dy = py - neckY;
       px = dx * ca - dy * sa; py = neckY + dx * sa + dy * ca;
-      px += sg * swayVX * (0.35 + 0.65 * w) * (0.5 + 0.5 * Math.abs(px));
+      /* 发丝摆动幅度按「头发最大增益」放宽（1.30 × (0.45+0.80) ≈ 1.63，取 1.7 保守），
+         包围盒只会偏大：宁可多清一小块 scissor，也不能把掩码几何裁掉 */
+      px += sg * swayVX * 1.7 * (0.55 + 0.45 * Math.abs(px));
       px += offVX * (0.35 + 0.65 * w);
       py += offVY * (0.35 + 0.65 * w);
       return [(px * 0.5 + 0.5) * CW, (py * 0.5 + 0.5) * CH];
