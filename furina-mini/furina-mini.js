@@ -21,8 +21,9 @@
     'attribute float aW;',
     // 手臂权重（CPU 端按部件归属烘好：整块手臂取同一值，内部零梯度，不会被剪开）
     'attribute float aArm;',
-    'uniform float uTime, uTilt, uBreath, uScale, uAspect, uBlink, uExpr, uAMul, uAhoA, uBody, uHip;',
-    'uniform vec2 uCenter, uNeck, uOff, uSway, uSkirt, uSkirtAmp, uHalf, uAhoP, uGaze;',
+    'uniform float uTime, uTilt, uBreath, uScale, uAspect, uBlink, uExpr, uAMul, uAhoA, uBody, uHip, uArmGain;',
+    // uDrag：次级惯性位移（x 头发、y 裙摆），由 CPU 端按头/身角速度积出的弹簧值
+    'uniform vec2 uCenter, uNeck, uOff, uSway, uSkirt, uSkirtAmp, uHalf, uAhoP, uGaze, uDrag;',
     'uniform vec4 uAho, uEye;',
     'varying vec2 vUv;',
     'varying float vA;',
@@ -98,6 +99,14 @@
     '  float hAmp = (0.30 + 0.70 * w) * (0.50 + 0.70 * tip) + 1.15 * hz;',
     '  p.x += lag * uSway.x * hAmp * (0.55 + 0.45 * abs(p.x));',
     '  p.y += lag * uSway.y * 0.45 * hAmp;',
+    // 次级惯性：头一摆，头发晚半拍才跟上（CPU 端弹簧积出的 uDrag.x）。
+    // 掩码比摆动用的 hz 更靠外（0.115~0.175）：脸颊、下颌、胸口中线都不参与，
+    // 否则快速转头时下巴与领口会被抹开。位移只依赖位置，碎层再多也不会撕开。
+    '  float hdz = smoothstep(0.115, 0.175, abs(hx)) * (1.0 - smoothstep(0.26, 0.36, abs(hx)))',
+    '            * (1.0 - smoothstep(uNeck.x + 0.10, uNeck.x + 0.26, aPos.y))',
+    '            * smoothstep(uNeck.x - 0.40, uNeck.x - 0.24, aPos.y);',
+    '  p.x += uDrag.x * hdz * (0.60 + 0.40 * abs(p.x));',
+    '  p.y += abs(uDrag.x) * 0.20 * hdz;',
     // 裙摆飘动：只作用在腰线以下的「裙幅」上。
     // 腿在中间（|x-中线| < 1.3×halfW）完全不动；裙幅/大衣下摆在两侧才飘，
     // 并且只对裙摆下摆以上的中带做渐隐（大衣垂摆延伸更低，不受下摆限制）。
@@ -117,10 +126,13 @@
     '  p.y += sin(ph - aPos.y * 6.2 + 2.2 + side * 3.2) * uSkirtAmp.y * sk;',
     // 裙尾随呼吸轻摆：吸气（bph>0）向观众左侧偏，呼气回来
     '  p.x += bph * 0.012 * sk;',
+    // 裙摆惯性：重心一移，裙幅滞后半拍再荡过去（uDrag.y 比头发更慢更钝）
+    '  p.x += uDrag.y * sk * 1.30;',
     // 手臂：待机摆动 = 整只手臂绕肩关节的小角度旋转（不是整体平移）。
     // 旋转轴在肩上，肩点位移为 0 → 手臂和躯干不会拉开；越到手位移越大，像钟摆。
     '  float armW = aArm;',
-    '  float armAng = sin(uTime * 1.15) * 0.026 + sin(uTime * 0.47 + 1.1) * 0.014;',
+    // uArmGain 由「挥手」类动作临时抬高：同一个钟摆被放大，末梢摆幅成倍增加
+    '  float armAng = (sin(uTime * 1.15) * 0.026 + sin(uTime * 0.47 + 1.1) * 0.014) * uArmGain;',
     '  float armSgn = aPos.x > uCenter.x ? 1.0 : -1.0;',
     '  vec2 armPiv = vec2((armSgn * 0.165 - uCenter.x) * uAspect, (uNeck.x + 0.055 - uCenter.y) * uScale);',
     '  vec2 armD = p - armPiv;',
@@ -498,7 +510,7 @@
     var uu = this.u = {};
     ['uTime', 'uTilt', 'uBreath', 'uScale', 'uAspect', 'uCenter', 'uNeck', 'uOff', 'uSway',
      'uSkirt', 'uSkirtAmp', 'uHalf', 'uPremul', 'uBlink', 'uExpr', 'uAMul',
-     'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze']
+     'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArmGain']
       .forEach(function (nm) { uu[nm] = gl.getUniformLocation(pr, nm); });
     this.uFull = uu;   // full 版 uniform 表（切精简版后切回时要还原）
     this._curMain = pr;  // 当前主渲染 program（full 或精简版）
@@ -1366,7 +1378,7 @@
         var ul = {};
         ['uTime', 'uTilt', 'uBreath', 'uScale', 'uAspect', 'uCenter', 'uNeck', 'uOff', 'uSway',
          'uSkirt', 'uSkirtAmp', 'uHalf', 'uPremul', 'uBlink', 'uExpr', 'uAMul',
-         'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze']
+         'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArmGain']
           .forEach(function (nm) { ul[nm] = gl.getUniformLocation(lp, nm); });
         this._litePr = lp;
         this._uLite = ul;
@@ -1503,11 +1515,18 @@
       surprise: { n: 'bounce', expr: 7,  dur: 1.1 },
       shyAct:   { n: 'shy',    expr: 10, dur: 1.5 },
       angry:    { n: 'shake',  expr: 8,  dur: 1.4 },
-      wink:     { n: 'tiltL',  expr: 5,  dur: 1.2 }
+      wink:     { n: 'tiltL',  expr: 5,  dur: 1.2 },
+      /* 面板动作：arm 表示这段时间把手臂钟摆放大（挥手感），不写就是普通钟摆 */
+      wave:     { n: 'bounce', expr: 5,  dur: 2.6, arm: 2.6 },
+      nod:      { n: 'nod',    expr: 0,  dur: 1.2 },
+      tiltL:    { n: 'tiltL',  expr: 0,  dur: 1.4 },
+      tiltR:    { n: 'tiltR',  expr: 0,  dur: 1.4 },
+      cheer:    { n: 'stretch',expr: 5,  dur: 2.6, arm: 2.6 }
     };
     var r = map[name] || map.happy;
     this._act = { name: r.n, expr: r.expr, t0: this._gtime || 0, dur: r.dur, amp: 1.0 };
     this._actT = (this._gtime || 0) + r.dur + 2.0 + Math.random() * 3.0;
+    if (r.arm) { this._armT = this._gtime || 0; this._armDur = r.arm; }
     if (this.frameCount > r.expr) {
       this.exprWant = r.expr;
       this._holdUntil = performance.now() + r.dur * 1000;
@@ -1625,7 +1644,8 @@
     var adt = Math.max(0.001, Math.min(0.05, dt));
     var hv = (this.cur.x - this._px) / adt;
     this._px = this.cur.x;
-    var at = -hv * 0.09 + Math.sin(time * 2.2) * 0.09 + Math.sin(time * 3.4 + 1.4) * 0.045;
+    var at = -hv * 0.09 + Math.sin(time * 2.2) * 0.09 + Math.sin(time * 3.4 + 1.4) * 0.045
+           + blinkW * 0.045;   // 每次眨眼给呆毛一个小脉冲 → 弹簧回弹成「抖一下」
     if (!idle) at = 0;
     if (at > 0.5) at = 0.5; else if (at < -0.5) at = -0.5;
     this.ahoV += (-(this.ahoA - at) * 46 - this.ahoV * 10) * adt;
@@ -1635,6 +1655,39 @@
       ? 0.0075 * Math.sin(time * 0.85) + 0.0042 * Math.sin(time * 0.33 + 2.1)
         + 0.0026 * Math.sin(time * 1.42 + 0.6) + nm.body
       : nm.body;
+
+    /* ---------- 次级惯性：头/身角速度 → 头发与裙摆的滞后拖拽 ----------
+       真人的头发不会和头同时到：头往右甩，发梢先被落在左边，再荡回来。
+       对「头部倾角」和「体态倾角」各跑一个二阶弹簧：目标位移正比于角速度反向，
+       弹簧再把它平滑成带过冲的拖尾。目标与位移都 clamp，防止快速甩头时穿模。
+       这两路只喂各自的掩码区（头发 hdz / 裙摆 sk），脸和躯干仍是刚体。 */
+    var tiltNow = -this.cur.x * 0.245 + nm.tilt;
+    if (this._iTp == null) {
+      this._iTp = tiltNow; this._iBp = this.bodyA;
+      this.iX = 0; this.iV = 0; this.bX = 0; this.bV = 0;
+    }
+    var avT = idle ? (tiltNow - this._iTp) / adt : 0;
+    var avB = idle ? (this.bodyA - this._iBp) / adt : 0;
+    this._iTp = tiltNow; this._iBp = this.bodyA;
+    var tgT = -avT * 0.050, tgB = -avB * 0.16;
+    if (tgT > 0.020) tgT = 0.020; else if (tgT < -0.020) tgT = -0.020;
+    if (tgB > 0.045) tgB = 0.045; else if (tgB < -0.045) tgB = -0.045;
+    this.iV += ((tgT - this.iX) * 150 - this.iV * 15) * adt;
+    this.iX += this.iV * adt;
+    this.bV += ((tgB - this.bX) * 88 - this.bV * 12) * adt;
+    this.bX += this.bV * adt;
+    if (this.iX > 0.024) this.iX = 0.024; else if (this.iX < -0.024) this.iX = -0.024;
+    if (this.bX > 0.050) this.bX = 0.050; else if (this.bX < -0.050) this.bX = -0.050;
+
+    /* 挥手类动作的手臂增益：把恒定钟摆临时放大，收尾平滑回落到 1 */
+    if (this.armGain == null) this.armGain = 1;
+    var agT = 1;
+    if (this._armT != null) {
+      var au = (time - this._armT) / (this._armDur || 2);
+      if (au >= 1 || au < 0) this._armT = null;
+      else { var ae = Math.sin(Math.PI * au); agT = 1 + 4.2 * ae * ae; }
+    }
+    this.armGain += (agT - this.armGain) * Math.min(1, dt * 7);
 
     gl.uniform1f(u.uTime, time);
     /* 头 / 眼 / 身三段协调：头部承担约 7.5° 的转向，眼珠只补剩余偏角；
@@ -1681,6 +1734,8 @@
     }
     gl.uniform1f(u.uBody, this.bodyA || 0);
     gl.uniform1f(u.uHip, b.hip);
+    gl.uniform2f(u.uDrag, this.iX || 0, this.bX || 0);
+    gl.uniform1f(u.uArmGain, this.armGain || 1);
     gl.uniform1f(u.uBlink, 0);
     gl.uniform1f(u.uExpr, 0);
 
