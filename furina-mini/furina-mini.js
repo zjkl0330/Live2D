@@ -55,13 +55,13 @@
     '  float chest = smoothstep(uNeck.x - 0.42, uNeck.x - 0.06, aPos.y)',
     '              * (1.0 - smoothstep(uNeck.x - 0.04, uNeck.x + 0.10, aPos.y));',
     '  float br = uBreath - 1.0;',
-    '  p.x *= 1.0 + br * 1.5 * chest;',
-    '  p.y += br * 0.55 * (0.35 + 0.65 * chest);',
+    '  p.x *= 1.0 + br * 2.0 * chest;',
+    '  p.y += br * 0.60 * (0.35 + 0.65 * chest);',
     // 肩线随呼吸横向微开（吸气耸肩）。只作用在颈下 0.34~0.06 的窄带，
     // 绕中线缩放 → 位移连续，肩与躯干之间不会被拉开。
     '  float shoulder = smoothstep(uNeck.x - 0.34, uNeck.x - 0.20, aPos.y)',
     '                 * (1.0 - smoothstep(uNeck.x - 0.18, uNeck.x - 0.06, aPos.y));',
-    '  p.x *= 1.0 + br * 0.9 * shoulder;',
+    '  p.x *= 1.0 + br * 1.25 * shoulder;',
     // 呼吸相位 -1..1（idle 关闭时 uBreath 恒 1 → 相位恒 0）
     '  float bph = clamp(br / 0.007, -1.0, 1.0);',
     // 眼球看向：必须在头部倾转「之前」做——眼球是在眼眶里转，眼眶随头转。
@@ -71,6 +71,9 @@
     '  float ew = smoothstep(uEye.x - 0.06, uEye.x + 0.07, aPos.x) * smoothstep(uEye.z + 0.06, uEye.z - 0.07, aPos.x)',
     '           * smoothstep(uEye.y - 0.035, uEye.y + 0.055, aPos.y) * smoothstep(uEye.w + 0.035, uEye.w - 0.055, aPos.y);',
     '  p += uGaze * 0.013 * ew;',
+    // 吸气时胸腔把颈椎顶高一点，头跟着抬起约 2px，呼气再落回。
+    // 少了这层，呼吸就只有胸口在动、头是钉死的，一眼能看出是「贴图在缩放」。
+    '  p.y += br * 0.38 * w;',
     // 头部绕「颈根」（uNeck.x）倾转。脖子（颈根~下巴）整块 w=1，和头完全同步转，
     // 所以下巴与脖子之间不会裂开；颈根以下在立领后面收成 0，躯干不受牵扯。
     '  float neckY = (uNeck.x - uCenter.y) * uScale;',
@@ -132,7 +135,9 @@
     // 旋转轴在肩上，肩点位移为 0 → 手臂和躯干不会拉开；越到手位移越大，像钟摆。
     '  float armW = aArm;',
     // uArmGain 由「挥手」类动作临时抬高：同一个钟摆被放大，末梢摆幅成倍增加
-    '  float armAng = (sin(uTime * 1.15) * 0.026 + sin(uTime * 0.47 + 1.1) * 0.014) * uArmGain;',
+    /* 待机摆动的两个正弦只是「有风」的底噪，幅度调小；真正让它像人的是 uBody 那一项——
+       身体换重心时手臂被带着走半拍，而不是自己按固定节拍摇。 */
+    '  float armAng = (sin(uTime * 1.15) * 0.016 + sin(uTime * 0.47 + 1.1) * 0.009 + uBody * 0.30) * uArmGain;',
     '  float armSgn = aPos.x > uCenter.x ? 1.0 : -1.0;',
     '  vec2 armPiv = vec2((armSgn * 0.165 - uCenter.x) * uAspect, (uNeck.x + 0.055 - uCenter.y) * uScale);',
     '  vec2 armD = p - armPiv;',
@@ -1486,7 +1491,9 @@
     { n: 'bounce', w: 1.0 },
     { n: 'shy', w: 0.8 },
     { n: 'lookL', w: 1.2 },
-    { n: 'lookR', w: 1.2 }
+    { n: 'lookR', w: 1.2 },
+    /* 低频小动作：抬手理一下头发。频率低到偶尔撞见一次才自然 */
+    { n: 'fixHair', w: 0.45 }
   ];
   var ACT_TOT = (function () { var t = 0, i; for (i = 0; i < ACT_POOL.length; i++) t += ACT_POOL[i].w; return t; })();
 
@@ -1513,15 +1520,19 @@
         this.exprWant = this._act.expr;
         this._holdUntil = performance.now() + this._act.dur * 1000;
       }
-      this._actT = time + this._act.dur + 2.0 + Math.random() * 4.2;
+      this._actT = time + this._act.dur + 1.3 + Math.random() * 3.2;
     }
     var a = this._act;
     if (a) {
       var u = (time - a.t0) / a.dur;
       if (u >= 1) this._act = null;
       else if (u >= 0) {
-        var env = Math.sin(Math.PI * u);
-        env = env * env * (3 - 2 * env);            // 更圆润的起落
+        /* 起势快、收尾慢：峰值提前到 40%，回落占 60%。
+           形状仍是两端斜率为 0 的 smoothstep —— 只是时间分配不对称，
+           不会像指数那样「啪」地弹起来。所有动作共用一条对称 sin 包络时，
+           节奏一模一样，是机械感的主要来源之一。 */
+        var pv = u < 0.40 ? u / 0.40 : 1 - (u - 0.40) / 0.60;
+        var env = pv * pv * (3 - 2 * pv);
         var s = a.amp;
         switch (a.name) {
           case 'tiltL':  out.tilt  = 0.075 * s * env; break;
@@ -1537,6 +1548,12 @@
           case 'shy':     out.body = 0.007 * s * Math.sin(u * Math.PI * 3) * env; out.tilt = 0.028 * s * env; break;
           case 'lookL':   out.tilt = 0.02 * s * env; break;
           case 'lookR':   out.tilt = -0.02 * s * env; break;
+          /* 抬右手理一下头发：只借用已有的手臂钟摆增益，不另外做手势图层。
+             峰值比挥手小一半，否则双手一起抡 15px 会像在摊手而不是理头发 */
+          case 'fixHair': out.tilt = -0.028 * s * env; out.body = 0.004 * env;
+                          if (this._armT == null) { this._armT = time; this._armDur = 1.8; }
+                          this._armPeak = 2.1;
+                          break;
           /* 摸头：低头 + 偏头，像被顺毛；下沉幅度比呼吸大一个量级才看得出来 */
           case 'pat':     out.offY = -0.030 * s * env; out.tilt = 0.090 * s * env;
                           out.breath = 0.010 * env; break;
@@ -1592,7 +1609,7 @@
     var r = map[name] || map.happy;
     this._act = { name: r.n, expr: r.expr, t0: this._gtime || 0, dur: r.dur, amp: 1.0 };
     this._actT = (this._gtime || 0) + r.dur + 2.0 + Math.random() * 3.0;
-    if (r.arm) { this._armT = this._gtime || 0; this._armDur = r.arm; }
+    if (r.arm) { this._armT = this._gtime || 0; this._armDur = r.arm; this._armPeak = 4.2; }
     /* 呆毛脉冲：给弹簧一个初速度，自然回弹成抖一下 */
     if (r.aho && this.ahoV != null) this.ahoV += r.aho * (Math.random() < 0.5 ? -1 : 1);
     /* 权杖也跟着晃一下：它有自己的弹簧，给初速度比直接改角度更自然 */
@@ -1612,21 +1629,46 @@
     this._dt = dt;
     var time = (t - this.t0) / 1000;
     this._gtime = time;
-    var e = 1 - Math.exp(-dt * 8);
-    this.cur.x += (this.target.x - this.cur.x) * e;
-    this.cur.y += (this.target.y - this.cur.y) * e;
+    /* 眼-头分时序：真人看东西是眼球先「跳」过去（~50ms），头随后才慢慢跟（~400ms）。
+       两者共用一根 cur 时，头眼永远同步，看着像整体在转的机器人。
+       跟随鼠标时头保持原来 8/s 的跟手速度；只有自动游移时头降到 4.6/s，
+       让眼睛明显抢先到位。 */
+    var eH = 1 - Math.exp(-dt * (this._gz ? 4.6 : 8));
+    var eE = 1 - Math.exp(-dt * 40);
+    this.cur.x += (this.target.x - this.cur.x) * eH;
+    this.cur.y += (this.target.y - this.cur.y) * eH;
+    if (!this.eye) this.eye = { x: 0, y: 0 };
+    this.eye.x += (this.target.x - this.eye.x) * eE;
+    this.eye.y += (this.target.y - this.eye.y) * eE;
 
     /* 视线游移：鼠标静止 4 秒后视线自动瞟向别处、偶尔回中，鼠标一动立即恢复跟随 */
     var idle0 = this.o.idle !== false;
     if (idle0 && this.o.gaze !== false && (this._ptrT == null || t - this._ptrT > 4000)) {
       if (this._gzT == null || t > this._gzT) {
-        this._gz = Math.random() < 0.22
-          ? { x: 0, y: 0 }
-          : { x: (Math.random() * 2 - 1) * 0.34, y: (Math.random() * 2 - 1) * 0.26 };
-        /* 2.6~6.8s 一次。1.6s 太密，头会像被谁拽着左右看，看着不安分 */
-        this._gzT = t + 2600 + Math.random() * 4200;
+        /* 三种看法，比例按真人静坐时的大致分布：
+           三成回来看观众（停 3~7s），两成「瞟一眼」就收（0.9~1.5s 的短探视），
+           剩下的看向别处待一会儿。只有长停没有短探，眼神会像监控摄像头在巡检。 */
+        var r0 = Math.random();
+        if (r0 < 0.32) {
+          this._gz = { x: 0, y: 0 };
+          this._gzT = t + 2600 + Math.random() * 2600;
+        } else if (r0 < 0.56) {
+          this._gz = { x: (Math.random() < 0.5 ? -1 : 1) * (0.20 + Math.random() * 0.16),
+                      y: (Math.random() * 2 - 1) * 0.18 };
+          this._gzT = t + 900 + Math.random() * 600;
+        } else {
+          this._gz = { x: (Math.random() * 2 - 1) * 0.34, y: (Math.random() * 2 - 1) * 0.26 };
+          this._gzT = t + 2600 + Math.random() * 4200;
+        }
+        /* 视线换点时三成概率顺带眨一下 —— 人找新目标时几乎都会眨眼，缺了这层会很「瞪」 */
+        if (Math.random() < 0.32) {
+          this._blinkT = t;
+          this._bl = { c: 66 + Math.random() * 34, h: 24 + Math.random() * 26, o: 132 + Math.random() * 70 };
+          this._nextBlink = t + 2600 + Math.random() * 3600;
+        }
       }
-      var ge = Math.min(1, dt * 1.5);
+      /* 目标点本身也要比头快一点：0.33s 到位，剩下的滞后交给头的 4.6/s */
+      var ge = Math.min(1, dt * 3.0);
       this.target.x += (this._gz.x - this.target.x) * ge;
       this.target.y += (this._gz.y - this.target.y) * ge;
     } else if (this._gz) { this._gz = null; this._gzT = null; }
@@ -1643,10 +1685,13 @@
     var idle = this.o.idle !== false;
     var nm = this.natural(time, idle);
     /* 呼吸：双频叠加 + 慢速深浅调制，不再是匀速循环 */
-    var breath = idle
-      ? 1 + (Math.sin(time * 1.35) * 0.0052 + Math.sin(time * 0.47 + 1.9) * 0.0019)
-          * (1 + 0.35 * Math.sin(time * 0.093)) + nm.breath
-      : 1;
+    /* 呼吸：真人吸气快、呼气慢（约 1:1.4），而且深浅一直在变。
+       相位调制 sin(ph - 0.42 sin ph) 把上升段压扁、下降段拉长，比对称正弦像肺；
+       再叠一层 15~45 秒周期的深浅漂移，避免每一口都一模一样。 */
+    var brPh = time * 1.22;
+    var brRaw = Math.sin(brPh - 0.42 * Math.sin(brPh));
+    var brDepth = 0.80 + 0.30 * Math.sin(time * 0.071 + 1.1) + 0.16 * Math.sin(time * 0.023);
+    var breath = idle ? 1 + brRaw * 0.0090 * brDepth + nm.breath : 1;
 
     /* ---------- 眨眼：3–6 秒一次，90ms 闭合 / 40ms 停留 / 180ms 张开；
                   约 1/6 概率连眨两下，避免节拍过于规律 ---------- */
@@ -1656,13 +1701,19 @@
       if (this._nextBlink == null) this._nextBlink = t + 1200 + Math.random() * 2400;
       if (t > this._nextBlink) {
         this._blinkT = t;
-        this._nextBlink = t + (Math.random() < 0.17 ? 240 : 3000 + Math.random() * 3400);
+        /* 每次的闭合/停顿/张开时长都不同：真人眨眼没有固定节拍 */
+        this._bl = { c: 62 + Math.random() * 42, h: 24 + Math.random() * 32, o: 128 + Math.random() * 86 };
+        /* 间隔取长尾：多数 2.2~6.4s，少数拖到 9s，两成概率连眨 */
+        this._nextBlink = t + (Math.random() < 0.2 ? 150 + Math.random() * 110
+          : (Math.random() < 0.25 ? 6200 + Math.random() * 2800 : 2200 + Math.random() * 4200));
       }
+      var bl = this._bl || (this._bl = { c: 82, h: 40, o: 180 });
+      var b0 = bl.c, b1 = b0 + bl.h, b2 = b1 + bl.o;
       var be = t - (this._blinkT || -1e9);
       if (be < 0) blinkW = 0;
-      else if (be < 90) blinkW = be / 90;
-      else if (be < 130) blinkW = 1;
-      else if (be < 310) blinkW = 1 - (be - 130) / 180;
+      else if (be < b0) blinkW = be / b0;
+      else if (be < b1) blinkW = 1;
+      else if (be < b2) blinkW = 1 - (be - b1) / bl.o;
       else blinkW = 0;
     }
 
@@ -1705,6 +1756,7 @@
     var exprW = this.exprW;
     /* 调试钩子：强制某一帧，用来逐帧核验 */
     if (this.o.forceBlink != null) blinkW = +this.o.forceBlink;
+    this._blinkW = blinkW;
     if (this.o.forceExpr != null) {
       this.exprFrame = +this.o.forceExpr | 0;
       exprW = this.o.forceExprW == null ? 1 : +this.o.forceExprW;
@@ -1729,7 +1781,11 @@
     /* 体态摇曳：多频叠加 + 随机小动作偏移，绕髋部（腿不动，躯干/手臂/头一起摆） */
     this.bodyA = idle
       ? 0.0075 * Math.sin(time * 0.85) + 0.0042 * Math.sin(time * 0.33 + 2.1)
-        + 0.0026 * Math.sin(time * 1.42 + 0.6) + nm.body
+        + 0.0026 * Math.sin(time * 1.42 + 0.6)
+        /* 站久了会换重心：20~60 秒的大周期慢摆，腿不动（shader 里 wb 从髋部往上渐入），
+           看起来像把重量从一只脚挪到另一只，而不是整个人在摇 */
+        + 0.0130 * Math.sin(time * 0.22 + 0.4) + 0.0064 * Math.sin(time * 0.095 + 2.7)
+        + nm.body
       : nm.body;
 
     /* ---------- 次级惯性：头/身角速度 → 头发与裙摆的滞后拖拽 ----------
@@ -1767,7 +1823,7 @@
     if (this._armT != null) {
       var au = (time - this._armT) / (this._armDur || 2);
       if (au >= 1 || au < 0) this._armT = null;
-      else { var ae = Math.sin(Math.PI * au); agT = 1 + 4.2 * ae * ae; }
+      else { var ae = Math.sin(Math.PI * au); agT = 1 + ((this._armPeak || 4.2) - 1) * ae * ae; }
     }
     this.armGain += (agT - this.armGain) * Math.min(1, dt * 7);
 
@@ -1786,7 +1842,7 @@
     /* 微扫视（micro-saccade）：空闲时每 2.7 秒视线小幅跳一次，前 12% 快速移动、其余静止。
        人眼静息时本来就不停微跳，没有这一层，眼珠会像玻璃珠一样死盯一个点。
        幅度 ≈ ±2px，只在 idle 时叠加，鼠标跟随优先级更高、直接盖在上面。 */
-    var gzX = this.cur.x * 0.85, gzY = -this.cur.y * 0.62;
+    var gzX = this.eye.x * 0.85, gzY = -this.eye.y * 0.62;
     if (idle) {
       var si = Math.floor(time / 2.7), sf = (time - si * 2.7) / 2.7;
       var se = sf < 0.12 ? sf / 0.12 : 1;
