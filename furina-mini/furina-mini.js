@@ -83,9 +83,9 @@
     // 全部由 sin 求值，位移场处处连续，同一顶点无论被几个图层引用都拿到同一位移，撕不开。
     '  float hx = aPos.x - uCenter.x;',
     '  float hb = sin(hx * 9.0 + 0.5) * 0.6 + sin(hx * 3.1 - 1.2) * 0.4;',
-    '  float lag = sin(uTime * 1.55 - aPos.y * 2.6 + hb * 2.2) * 0.42',
-    '            + sin(uTime * 0.63 + 1.3 + hx * 2.4) * 0.18',
-    '            + sin(uTime * 2.70 - aPos.y * 5.6 + hx * 34.0) * 0.22;',
+    '  float lag = sin(uTime * 1.55 - aPos.y * 2.6 + hb * 2.2) * 0.34',
+    '            + sin(uTime * 0.63 + 1.3 + hx * 2.4) * 0.13',
+    '            + sin(uTime * 1.90 - aPos.y * 4.4 + hx * 22.0) * 0.08;',
     // 发梢增益：离发根越远（越靠下）摆幅越大 —— 头发有质量，发尾才是甩得最狠的地方
     '  float tip = 1.0 - smoothstep(uSkirt.x, uNeck.x, aPos.y);',
     // 发丝区：两侧（|x-cx| 大）从耳侧一路垂到胸口的那一片 —— 正是长发所在。
@@ -96,7 +96,7 @@
     '           * (1.0 - smoothstep(0.26, 0.36, abs(hx)))',
     '           * (1.0 - smoothstep(uNeck.x + 0.10, uNeck.x + 0.34, aPos.y))',
     '           * smoothstep(uNeck.x - 0.40, uNeck.x - 0.24, aPos.y);',
-    '  float hAmp = (0.30 + 0.70 * w) * (0.50 + 0.70 * tip) + 1.15 * hz;',
+    '  float hAmp = (0.30 + 0.70 * w) * (0.50 + 0.70 * tip) + 0.72 * hz;',
     '  p.x += lag * uSway.x * hAmp * (0.55 + 0.45 * abs(p.x));',
     '  p.y += lag * uSway.y * 0.45 * hAmp;',
     // 次级惯性：头一摆，头发晚半拍才跟上（CPU 端弹簧积出的 uDrag.x）。
@@ -654,8 +654,10 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       this.wtex = wt;
-      this.wandA = 0; this.wandV = 0;
       this.wandBase = 0.41;   /* 基础倾角 23.5°，与旧版立绘抠图一致 */
+      /* 初值必须直接落在基座上：从 0 起步会让权杖在首屏「刷」地甩过去一次，
+         看着像抽了一下。老用户不会在意，但每次打开都甩一次很出戏。 */
+      this.wandA = this.wandBase; this.wandV = 0;
     }
 
     /* ---------- 7. 取景（边界框由 build() 顺带算出） ---------- */
@@ -1328,7 +1330,7 @@
 
   Furina.prototype.start = function () {
     var self = this;
-    var lastT = 0, acc = 0, cnt = 0, winT = 0;
+    var lastT = 0, acc = 0, cnt = 0, winT = 0, longN = 0;
     function frame(t) {
       self.raf = requestAnimationFrame(frame);
       if (self.visible === false || self.pageVisible === false) { lastT = t; return; }
@@ -1336,10 +1338,16 @@
          低帧率机器上窗口也只占 1 秒，降档不会拖很久 */
       var dt = t - lastT; lastT = t;
       if (!winT) winT = t;
-      if (dt > 0.5) { acc += Math.min(dt, 250); cnt++; }
+      if (dt > 0.5) {
+        acc += Math.min(dt, 250); cnt++;
+        /* 长帧 = 明显超出「当前档位自己的」帧预算。降档只看这个，不看平均帧时间：
+           限帧档（_fiv 33/42ms）的平均帧时间天然大于 26ms，用平均判据会把自己
+           一路降到底、又永远达不到升档线，表现成开一会儿就糊、再也没清楚过。 */
+        if (dt > (self._fiv || 16.7) * 1.8) longN++;
+      }
       if (t - winT >= 1000) {
-        if (cnt >= 3) self.autoPerf(acc / cnt);
-        acc = 0; cnt = 0; winT = t;
+        if (cnt >= 3) self.autoPerf(acc / cnt, longN);
+        acc = 0; cnt = 0; longN = 0; winT = t;
       }
       /* 帧率上限（降档后省电省 GPU；0 = 不限制） */
       var iv = self._fiv || 0;
@@ -1353,16 +1361,21 @@
   /* ---------- 自适应性能：帧时间超标就降档（分辨率+帧率），稳定后缓慢升回 ----------
      L0: 100%/60fps  L1: 85%/30  L2: 70%/30  L3: 60%/30  L4: 50%/30  L5: 40%/24
      降档快（严重卡顿立即降，轻微卡顿连续 2 个坏窗口），升档慢（6 个好窗口 + 10 秒冷却） */
-  Furina.prototype.autoPerf = function (avgMs) {
+  Furina.prototype.autoPerf = function (avgMs, longN) {
     var L = this._perfL || 0;
-    if (avgMs > 26) {
+    longN = longN || 0;
+    var cap = this._fiv || 16.7;
+    /* 判据相对当前档位的帧预算：cap=16.7 时 31ms 平均就算坏；
+       cap=33 时 33ms 是限帧本身的结果，只有出现 >59ms 的长帧才算真的扛不住 */
+    var bad = longN >= 2 || avgMs > Math.max(cap * 1.85, 30);
+    if (bad) {
       this._badN = (this._badN || 0) + 1; this._goodN = 0;
-      if (L < 5 && (this._badN >= 2 || avgMs > 45)) { this._perfL = L + 1; this._badN = 0; this.applyPerf(); }
-    } else if (avgMs < 15) {
+      if (L < 5 && (this._badN >= 2 || longN >= 4)) { this._perfL = L + 1; this._badN = 0; this.applyPerf(); }
+    } else if (longN === 0) {
       this._goodN = (this._goodN || 0) + 1; this._badN = 0;
       var now = performance.now();
-      if (this._goodN >= 6 && L > 0 && now > (this._cool || 0)) {
-        this._perfL = L - 1; this._goodN = 0; this._cool = now + 10000; this.applyPerf();
+      if (this._goodN >= 8 && L > 0 && now > (this._cool || 0)) {
+        this._perfL = L - 1; this._goodN = 0; this._cool = now + 12000; this.applyPerf();
       }
     } else { this._badN = 0; this._goodN = 0; }
   };
@@ -1609,8 +1622,9 @@
       if (this._gzT == null || t > this._gzT) {
         this._gz = Math.random() < 0.22
           ? { x: 0, y: 0 }
-          : { x: (Math.random() * 2 - 1) * 0.55, y: (Math.random() * 2 - 1) * 0.45 };
-        this._gzT = t + 1600 + Math.random() * 3400;
+          : { x: (Math.random() * 2 - 1) * 0.34, y: (Math.random() * 2 - 1) * 0.26 };
+        /* 2.6~6.8s 一次。1.6s 太密，头会像被谁拽着左右看，看着不安分 */
+        this._gzT = t + 2600 + Math.random() * 4200;
       }
       var ge = Math.min(1, dt * 1.5);
       this.target.x += (this._gz.x - this.target.x) * ge;
@@ -1682,7 +1696,7 @@
     if (this.exprFrame == null) this.exprFrame = 0;
     if (this.exprW == null) this.exprW = 0;
     if (this.exprFrame !== want) {
-      this.exprW -= dt * 11;
+      this.exprW -= dt * 7;
       if (this.exprW <= 0) { this.exprW = 0; this.exprFrame = want; }
     } else {
       var et = want ? 1 : 0;
@@ -1705,8 +1719,13 @@
            + blinkW * 0.045;   // 每次眨眼给呆毛一个小脉冲 → 弹簧回弹成「抖一下」
     if (!idle) at = 0;
     if (at > 0.5) at = 0.5; else if (at < -0.5) at = -0.5;
-    this.ahoV += (-(this.ahoA - at) * 46 - this.ahoV * 10) * adt;
-    this.ahoA += this.ahoV * adt;
+    /* 呆毛弹簧：同样走定长子步（低帧率下单步积分会把回弹放大成抖动） */
+    var nA = adt > 0.0125 ? Math.ceil(adt / 0.0125) : 1;
+    var hA = adt / nA;
+    for (var ai = 0; ai < nA; ai++) {
+      this.ahoV += (-(this.ahoA - at) * 46 - this.ahoV * 10) * hA;
+      this.ahoA += this.ahoV * hA;
+    }
     /* 体态摇曳：多频叠加 + 随机小动作偏移，绕髋部（腿不动，躯干/手臂/头一起摆） */
     this.bodyA = idle
       ? 0.0075 * Math.sin(time * 0.85) + 0.0042 * Math.sin(time * 0.33 + 2.1)
@@ -1729,10 +1748,16 @@
     var tgT = -avT * 0.050, tgB = -avB * 0.16;
     if (tgT > 0.020) tgT = 0.020; else if (tgT < -0.020) tgT = -0.020;
     if (tgB > 0.045) tgB = 0.045; else if (tgB < -0.045) tgB = -0.045;
-    this.iV += ((tgT - this.iX) * 150 - this.iV * 15) * adt;
-    this.iX += this.iV * adt;
-    this.bV += ((tgB - this.bX) * 88 - this.bV * 12) * adt;
-    this.bX += this.bV * adt;
+    /* 定步长子步积分：刚度 150 在 30fps 以下用单步显式欧拉会数值振荡，
+       表现成头发/裙摆「自己抽一下」；拆到 ≤12.5ms 一步后任意帧率都稳。 */
+    var nS = adt > 0.0125 ? Math.ceil(adt / 0.0125) : 1;
+    var hS = adt / nS;
+    for (var si = 0; si < nS; si++) {
+      this.iV += ((tgT - this.iX) * 150 - this.iV * 15) * hS;
+      this.iX += this.iV * hS;
+      this.bV += ((tgB - this.bX) * 88 - this.bV * 12) * hS;
+      this.bX += this.bV * hS;
+    }
     if (this.iX > 0.024) this.iX = 0.024; else if (this.iX < -0.024) this.iX = -0.024;
     if (this.bX > 0.050) this.bX = 0.050; else if (this.bX < -0.050) this.bX = -0.050;
 
