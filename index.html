@@ -39,6 +39,16 @@
     display:flex;flex-direction:column;justify-content:center;gap:clamp(16px,2.6vh,26px)}
   .stage{position:relative;flex:0 0 auto;display:flex;align-items:flex-end;
     justify-content:center;padding-bottom:clamp(28px,6vh,64px)}
+  /* 首屏提示：告诉她身上点哪儿有反应，点一下或几秒后自己退场。
+     放顶部（模型头顶以上的空白带），不压脚也不和底部面板抢位置 */
+  .hint{position:absolute;left:50%;top:clamp(14px,2.6vh,26px);transform:translate(-50%,-8px);
+    padding:7px 15px;border-radius:999px;white-space:nowrap;z-index:3;
+    font-size:12.5px;letter-spacing:.02em;color:#c3daf7;pointer-events:none;
+    background:rgba(10,19,36,.74);border:1px solid rgba(140,185,255,.20);
+    -webkit-backdrop-filter:blur(9px);backdrop-filter:blur(9px);
+    box-shadow:0 6px 22px rgba(4,10,22,.45);
+    opacity:0;transition:opacity .55s ease,transform .55s cubic-bezier(.2,.9,.3,1)}
+  .hint.on{opacity:1;transform:translate(-50%,0)}
 
   .tag{display:inline-flex;align-items:center;gap:9px;align-self:flex-start;
     padding:6px 13px 6px 10px;border:1px solid var(--line);border-radius:999px;
@@ -126,7 +136,8 @@
       原模型是一个 <b>95.5 MB</b> 的 <code>moc3</code>，浏览器得先下完才能动。
       这里把它拆成量化网格 + 一张 WebP 图集：<b>不用 Cubism Core，不引任何运行时库</b>，
       光栅化是一段手写的 WebGL。<br>
-      眨眼、表情、呼吸、发丝与裙摆、体态摇曳、呆毛弹簧物理都是<b>真帧数据</b>或顶点着色器算的，她不会僵在原地。
+      眨眼、表情、呼吸、发丝与裙摆、体态摇曳、呆毛弹簧物理都是<b>真帧数据</b>或顶点着色器算的，她不会僵在原地。<br>
+      点她身上的不同部位试试——<b>头顶、脸颊、侧发、手臂、胸口、裙摆</b>，反应各不相同。
     </p>
 
     <div class="bars">
@@ -146,6 +157,7 @@
     <div class="halo"></div>
     <div class="glow"></div>
     <div id="f"></div>
+    <div class="hint" id="hint">点她的头顶 · 脸颊 · 手 · 裙摆，反应各不相同</div>
   </div>
 </div>
 
@@ -214,7 +226,7 @@
   /* CDN 缓存穿透版本号：CDN 用 commit SHA 引用（缓存内容永远精确）；发新版后需同步更新 SHA。
      推送新版后 CDN 线路可能还在发旧文件。资源 URL 带上 VER 后，
      新版本号必然 miss 回源拉最新。每次更新 JS 后改一下 VER 即可。 */
-  var VER = 'v20261202a';
+  var VER = 'v20261203a';
   /* 同域（本地部署）与仓库目录各备选一个路径，谁的 furina-mini.js 在就用谁 */
   var CAND = ['furina-mini/furina-mini.js'];
 
@@ -277,6 +289,16 @@
         document.getElementById('m-v').textContent = model.vertCount.toLocaleString('en-US');
         document.getElementById('m-d').textContent = model.runV0.length;
         boot.classList.add('done');
+        /* 首屏提示：延迟一点出现（等模型淡入），点一下立刻收走 */
+        var hint = document.getElementById('hint'), hintT1, hintT2;
+        if (hint) {
+          hintT1 = setTimeout(function () { hint.classList.add('on'); }, 900);
+          hintT2 = setTimeout(function () { hint.classList.remove('on'); }, 7000);
+          document.getElementById('f').addEventListener('pointerdown', function () {
+            clearTimeout(hintT1); clearTimeout(hintT2);
+            hint.classList.remove('on');
+          }, { once: true });
+        }
       })
       .catch(function (e) {
         bootFail('加载失败：' + (e && e.message ? e.message : e),

@@ -1212,6 +1212,8 @@
     }
 
     cv.addEventListener('pointerdown', function (e) {
+      /* 阻止默认行为：否则按下会开始拖选文本，松手时整块页面被蓝色高亮 */
+      e.preventDefault();
       on = true; pid = e.pointerId; moved = 0;
       sx = e.clientX; sy = e.clientY; ox = drag.x; oy = drag.y;
       /* 命中杖头（露出身体的水晶段）→ 拖杖；否则拖模型（杖跟随）。
@@ -1262,15 +1264,35 @@
       if (moved > 3) e.preventDefault();
     });
 
-    function end() {
+    /* 点在哪就演哪一套：把世界坐标按躯干基准切成头/发/脸/手/胸/裙几个区。
+       只做区域判定不读拾取缓冲 —— readPixels 在移动端会阻塞管线，
+       而这几块的相对位置是固定的，用包围盒就够准。 */
+    self.pickPart = function (w) {
+      var b = self.base, dx = w[0] - b.cx, y = w[1], ax = Math.abs(dx);
+      /* 点到画布空白（模型轮廓之外）就不响应，避免"点天空也害羞" */
+      if (ax > b.halfW * 1.75 || y > 0.78 || y < -0.44) return null;
+      if (y >= b.neckTop - 0.012) {                 // 下巴以上：整颗头
+        if (ax >= 0.115 && y <= 0.60) return 'hairFlip';  // 两侧垂发
+        if (y >= 0.60 || ax >= 0.135) return 'patHead';   // 头顶/颅侧
+        return 'pokeFace';                                 // 脸
+      }
+      if (y >= b.skirtTop) {                        // 腰到下巴：躯干/手臂
+        if (ax >= 0.155) return 'handWave';         // 手臂与手
+        return 'chestShy';
+      }
+      return 'curtsy';                              // 裙摆
+    };
+
+    function end(e) {
       if (!on) return;
       on = false; wdrag = false; wref = null;
       cv.style.cursor = 'grab';
       try { cv.releasePointerCapture(pid); } catch (x) {}
-      /* 点一下模型（非拖动、非权杖）→ 随机互动反应动作+表情 */
+      /* 点一下模型（非拖动、非权杖）→ 按部位给反应 */
       if (moved < 6 && !self._wasWdrag) {
-        var pool = ['happy', 'wink', 'shyAct', 'surprise', 'happy', 'angry'];
-        self.react(pool[(Math.random() * pool.length) | 0]);
+        var wpt = e && e.clientX != null ? toWorld(e) : null;
+        var part = wpt ? self.pickPart(wpt) : null;
+        if (part) self.react(part);
       }
       self._wasWdrag = false;
     }
@@ -1502,6 +1524,17 @@
           case 'shy':     out.body = 0.007 * s * Math.sin(u * Math.PI * 3) * env; out.tilt = 0.028 * s * env; break;
           case 'lookL':   out.tilt = 0.02 * s * env; break;
           case 'lookR':   out.tilt = -0.02 * s * env; break;
+          /* 摸头：低头 + 偏头，像被顺毛；下沉幅度比呼吸大一个量级才看得出来 */
+          case 'pat':     out.offY = -0.030 * s * env; out.tilt = 0.090 * s * env;
+                          out.breath = 0.010 * env; break;
+          /* 甩发：头快速左右摆三下，发丝靠惯性弹簧自然被甩开 */
+          case 'hairFlip': out.tilt = 0.110 * s * Math.sin(u * Math.PI * 3) * env; break;
+          /* 戳脸：先缩一下再回弹，幅度小但快 */
+          case 'poke':    out.offY = -0.022 * s * Math.sin(Math.PI * Math.min(1, u * 3.2));
+                          out.tilt = -0.040 * s * Math.sin(Math.PI * Math.min(1, u * 1.5)); break;
+          /* 提裙礼：缓慢下沉 + 前倾感（重心下压、肩线收） */
+          case 'curtsy':  out.offY = -0.048 * env; out.body = 0.012 * env;
+                          out.breath = 0.008 * env; out.tilt = 0.040 * s * env; break;
         }
       }
     }
@@ -1510,6 +1543,19 @@
 
   /* 点击互动反应：立即触发一个动作+配套表情，不受调度间隔限制 */
   Furina.prototype.react = function (name) {
+    /* 连点同一处会不耐烦：1.6s 内第三次开始换成生气，避免戳半天反应都一样。
+       只对「点身体部位」生效，面板上的动作按钮连点仍按原样播。 */
+    var now0 = this._gtime || 0;
+    var isPart = name === 'patHead' || name === 'pokeFace' || name === 'hairFlip' ||
+                 name === 'handWave' || name === 'chestShy' || name === 'curtsy';
+    if (isPart && name === this._lastPart && now0 - (this._lastPartT || -99) < 1.6) {
+      this._partN = (this._partN || 1) + 1;
+    } else {
+      this._partN = 1;
+    }
+    this._lastPart = name; this._lastPartT = now0;
+    if (isPart && this._partN >= 3) { name = 'angry'; this._partN = 0; }
+
     var map = {
       happy:    { n: 'bounce', expr: 5,  dur: 1.0 },
       surprise: { n: 'bounce', expr: 7,  dur: 1.1 },
@@ -1517,16 +1563,27 @@
       angry:    { n: 'shake',  expr: 8,  dur: 1.4 },
       wink:     { n: 'tiltL',  expr: 5,  dur: 1.2 },
       /* 面板动作：arm 表示这段时间把手臂钟摆放大（挥手感），不写就是普通钟摆 */
-      wave:     { n: 'bounce', expr: 5,  dur: 2.6, arm: 2.6 },
+      wave:     { n: 'bounce', expr: 5,  dur: 3.2, arm: 3.6 },
       nod:      { n: 'nod',    expr: 0,  dur: 1.2 },
       tiltL:    { n: 'tiltL',  expr: 0,  dur: 1.4 },
       tiltR:    { n: 'tiltR',  expr: 0,  dur: 1.4 },
-      cheer:    { n: 'stretch',expr: 5,  dur: 2.6, arm: 2.6 }
+      cheer:    { n: 'stretch',expr: 5,  dur: 2.8, arm: 3.2 },
+      /* 部位点击：命中哪里就演哪一套，表情也跟着换 */
+      patHead:  { n: 'pat',     expr: 5,  dur: 1.6, aho: 1.5 },
+      pokeFace: { n: 'poke',    expr: 7,  dur: 1.0 },
+      hairFlip: { n: 'hairFlip',expr: 5,  dur: 1.5 },
+      handWave: { n: 'bounce',  expr: 5,  dur: 3.2, arm: 3.8 },
+      chestShy: { n: 'shy',     expr: 10, dur: 1.8 },
+      curtsy:   { n: 'curtsy',  expr: 5,  dur: 2.2 }
     };
     var r = map[name] || map.happy;
     this._act = { name: r.n, expr: r.expr, t0: this._gtime || 0, dur: r.dur, amp: 1.0 };
     this._actT = (this._gtime || 0) + r.dur + 2.0 + Math.random() * 3.0;
     if (r.arm) { this._armT = this._gtime || 0; this._armDur = r.arm; }
+    /* 呆毛脉冲：给弹簧一个初速度，自然回弹成抖一下 */
+    if (r.aho && this.ahoV != null) this.ahoV += r.aho * (Math.random() < 0.5 ? -1 : 1);
+    /* 权杖也跟着晃一下：它有自己的弹簧，给初速度比直接改角度更自然 */
+    if (this.wandV != null) this.wandV += (Math.random() < 0.5 ? -0.22 : 0.22);
     if (this.frameCount > r.expr) {
       this.exprWant = r.expr;
       this._holdUntil = performance.now() + r.dur * 1000;
