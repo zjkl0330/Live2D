@@ -21,9 +21,9 @@
     'attribute float aW;',
     // 手臂权重（CPU 端按部件归属烘好：整块手臂取同一值，内部零梯度，不会被剪开）
     'attribute float aArm;',
-    'uniform float uTime, uTilt, uBreath, uScale, uAspect, uBlink, uExpr, uAMul, uAhoA, uBody, uHip, uArmGain;',
+    'uniform float uTime, uTilt, uBreath, uScale, uAspect, uBlink, uExpr, uAMul, uAhoA, uBody, uHip;',
     // uDrag：次级惯性位移（x 头发、y 裙摆），由 CPU 端按头/身角速度积出的弹簧值
-    'uniform vec2 uCenter, uNeck, uOff, uSway, uSkirt, uSkirtAmp, uHalf, uAhoP, uGaze, uDrag;',
+    'uniform vec2 uCenter, uNeck, uOff, uSway, uSkirt, uSkirtAmp, uHalf, uAhoP, uGaze, uDrag, uArm;',
     'uniform vec4 uAho, uEye;',
     'varying vec2 vUv;',
     'varying float vA;',
@@ -114,6 +114,11 @@
     // 腿在中间（|x-中线| < 1.3×halfW）完全不动；裙幅/大衣下摆在两侧才飘，
     // 并且只对裙摆下摆以上的中带做渐隐（大衣垂摆延伸更低，不受下摆限制）。
     '  float skY = clamp((uSkirt.x - aPos.y) / (uSkirt.x - uSkirt.y), 0.0, 1.0);',
+    /* 腰线锁：裙摆摆动原先从「胸线」(uSkirt.x) 就开始线性增长，到短裤腰头已经有
+       八成幅度（≈25px）。两侧大衣摆被左右推着走、中间的短裤和腿不动，
+       腰上就像被横向切开一道。这里改成二次方 + 髋部衰减：腰头附近只剩两成，
+       越到下摆越放开 —— 布料的重量本来就该堆在下摆，不是挂在腰上。 */
+    '  skY = pow(skY, 2.2) * mix(0.22, 1.0, 1.0 - smoothstep(-0.19, -0.045, aPos.y));',
     '  float sideF = abs(aPos.x - uCenter.x) / uHalf.x;',
     '  float drape = smoothstep(1.30, 1.90, sideF);',
     '  float hem = mix(smoothstep(uSkirt.y - 0.045, uSkirt.y + 0.025, aPos.y), 1.0, drape);',
@@ -134,14 +139,18 @@
     // 手臂：待机摆动 = 整只手臂绕肩关节的小角度旋转（不是整体平移）。
     // 旋转轴在肩上，肩点位移为 0 → 手臂和躯干不会拉开；越到手位移越大，像钟摆。
     '  float armW = aArm;',
-    // uArmGain 由「挥手」类动作临时抬高：同一个钟摆被放大，末梢摆幅成倍增加
-    /* 待机摆动的两个正弦只是「有风」的底噪，幅度调小；真正让它像人的是 uBody 那一项——
-       身体换重心时手臂被带着走半拍，而不是自己按固定节拍摇。 */
-    '  float armAng = (sin(uTime * 1.15) * 0.016 + sin(uTime * 0.47 + 1.1) * 0.009 + uBody * 0.30) * uArmGain;',
-    '  float armSgn = aPos.x > uCenter.x ? 1.0 : -1.0;',
-    '  vec2 armPiv = vec2((armSgn * 0.165 - uCenter.x) * uAspect, (uNeck.x + 0.055 - uCenter.y) * uScale);',
+    /* 手臂真正的关节运动：uArm.x = 右臂角度、uArm.y = 左臂角度（弧度，正 = 向外抬）。
+       轴放在肩关节（y≈颈根）而不是以前脖子上方 0.055 处：轴越贴近肩膀，袖根位移
+       越小，抬起时袖口和肩线不会被拉开。aArm 是「每块部件一个常数」的关节权重
+       （袖管 0.6、袖口/手套 1.0），部件内部是刚体，不会把叠压的手套抽出来。 */
+    '  float armR = aPos.x > uCenter.x ? 1.0 : 0.0;',
+    '  float armAng = mix(uArm.y, uArm.x, armR);',
+    '  float armSgn = armR > 0.5 ? 1.0 : -1.0;',
+    /* 手臂绕肩关节整体旋转：袖管/袖口/手套必须作为一整块移动，按高度做渐变
+       会把互相叠压的手套从袖口里抽出来。肩窝的露白靠小幅角度控制。 */
+    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect, (uNeck.x - 0.010 - uCenter.y) * uScale);',
     '  vec2 armD = p - armPiv;',
-    '  float armAa = armAng * armW;',
+    '  float armAa = armAng * armW * armSgn;',
     '  p = armPiv + vec2(armD.x * cos(armAa) - armD.y * sin(armAa),',
     '                    armD.x * sin(armAa) + armD.y * cos(armAa));',
     '  p.y += bph * 0.004 * armW;',
@@ -177,10 +186,10 @@
     'attribute vec2 aBlink;',
     'attribute vec2 aExpr;',
     'attribute float aW;',
-    // 手臂权重（CPU 端按部件归属烘好：整块手臂取同一值，内部零梯度，不会被剪开）
+    // 手臂权重（CPU 端烘好：袖根 0 → 手掌 1 的连续梯度；按位置取值，重叠图层同值不撕裂）
     'attribute float aArm;',
     'uniform float uTilt, uBreath, uScale, uAspect, uBlink, uExpr, uAMul, uBody, uHip;',
-    'uniform vec2 uCenter, uNeck, uOff, uGaze;',
+    'uniform vec2 uCenter, uNeck, uOff, uGaze, uArm;',
     'uniform vec4 uEye;',
     'varying vec2 vUv;',
     'varying float vA;',
@@ -197,8 +206,29 @@
     '  float ab = uBody * wb;',
     '  vec2 hd = vec2(p.x, p.y - hipY);',
     '  p = vec2(hd.x * cos(ab) - hd.y * sin(ab), hipY + hd.x * sin(ab) + hd.y * cos(ab));',
-    // 呼吸：只保留整体小幅升降（胸腔扩张与裙尾摆动省略）
-    '  p.y += (uBreath - 1.0) * 0.19;',
+    /* 呼吸：与 full 版同一套「胸腔局部起伏 + 肩线微开」。
+       旧版这里只做整体升降，降档瞬间胸腔会突然瘪回去、腰线上下错开一截，
+       正好落在腰上；两版行为一致后，LOD 切换不再有这道台阶。 */
+    '  float chest = smoothstep(uNeck.x - 0.42, uNeck.x - 0.06, aPos.y)',
+    '              * (1.0 - smoothstep(uNeck.x - 0.04, uNeck.x + 0.10, aPos.y));',
+    '  float br = uBreath - 1.0;',
+    '  p.x *= 1.0 + br * 2.0 * chest;',
+    '  p.y += br * 0.60 * (0.35 + 0.65 * chest);',
+    '  float shoulder = smoothstep(uNeck.x - 0.34, uNeck.x - 0.20, aPos.y)',
+    '                 * (1.0 - smoothstep(uNeck.x - 0.18, uNeck.x - 0.06, aPos.y));',
+    '  p.x *= 1.0 + br * 1.25 * shoulder;',
+    // 手臂关节（与 full 版一致，低端机上也抬得起来）
+    '  float armW = aArm;',
+    '  float armR = aPos.x > uCenter.x ? 1.0 : 0.0;',
+    '  float armAng = mix(uArm.y, uArm.x, armR);',
+    '  float armSgn = armR > 0.5 ? 1.0 : -1.0;',
+    /* 手臂绕肩关节整体旋转：袖管/袖口/手套必须作为一整块移动，按高度做渐变
+       会把互相叠压的手套从袖口里抽出来。肩窝的露白靠小幅角度控制。 */
+    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect, (uNeck.x - 0.010 - uCenter.y) * uScale);',
+    '  vec2 armD = p - armPiv;',
+    '  float armAa = armAng * armW * armSgn;',
+    '  p = armPiv + vec2(armD.x * cos(armAa) - armD.y * sin(armAa),',
+    '                    armD.x * sin(armAa) + armD.y * cos(armAa));',
     // 眼球看向（与 full 版一致：先局部位移，再随头旋转）
     '  float ew = smoothstep(uEye.x - 0.06, uEye.x + 0.07, aPos.x) * smoothstep(uEye.z + 0.06, uEye.z - 0.07, aPos.x)',
     '           * smoothstep(uEye.y - 0.035, uEye.y + 0.055, aPos.y) * smoothstep(uEye.w + 0.035, uEye.w - 0.055, aPos.y);',
@@ -333,7 +363,7 @@
       size: 320,
       follow: true,
       idle: true,
-      dpr: Math.min(global.devicePixelRatio || 1, 2),   // 上限 2：retina 已够清晰，3 的像素量贵 44%
+      dpr: Math.min(Math.max(global.devicePixelRatio || 1, 1.5), 2),   // 1x 屏也超采样 1.5 倍，上限 2
       maxPixels: 3200000,  // 画布总像素上限，超了自动降 dpr，避免手机 GPU 吃力
       draggable: true,     // 可以按住拖动，双击回到原位
       mesh: 'furina-mesh.bin',
@@ -515,7 +545,7 @@
     var uu = this.u = {};
     ['uTime', 'uTilt', 'uBreath', 'uScale', 'uAspect', 'uCenter', 'uNeck', 'uOff', 'uSway',
      'uSkirt', 'uSkirtAmp', 'uHalf', 'uPremul', 'uBlink', 'uExpr', 'uAMul',
-     'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArmGain']
+     'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArm']
       .forEach(function (nm) { uu[nm] = gl.getUniformLocation(pr, nm); });
     this.uFull = uu;   // full 版 uniform 表（切精简版后切回时要还原）
     this._curMain = pr;  // 当前主渲染 program（full 或精简版）
@@ -1058,7 +1088,17 @@
         } else {                                    // 低位（袖口/手套/手指）
           if (aw2 <= 0.22 * bb.w && ymn >= b.neck - 0.34 * bh) partArm[k] = 1;
         }
-        if (partArm[k]) mode[k] = 0;                // 不跟头
+        if (partArm[k]) {
+          mode[k] = 0;                              // 不跟头
+          /* 关节权重按「这个部件的顶端在哪」给一个整块常数，而不是逐顶点渐变：
+             逐顶点渐变会把互相叠压的手套从袖口里抽出来（同一高度不同部件拿到不同值）。
+             整块常数保证每个部件自身是刚体；袖管 0.60、袖口/手套 1.00，
+             两者重叠 27px，抬臂时 0.4×角度的相对位移完全藏在叠压里。
+             袖管只吃六成角，肩窝被拉开的缝隙也压到 1~2px。 */
+          var wp = (0.19 - pby1[k]) / 0.08;
+          wp = wp < 0 ? 0 : (wp > 1 ? 1 : wp);
+          partArm[k] = 0.60 + 0.40 * (wp * wp * (3 - 2 * wp));
+        }
       }
     }
     /* 顶点 -> 所属 drawable（同一顶点可能被多个部件引用，取任一个即可） */
@@ -1071,6 +1111,10 @@
     for (i = 0; i < V; i++) {
       var y = d.pos[i * 2 + 1] / KQ;
       var ok_ = own[i] >= 0 ? own[i] : -1;
+      /* 手臂权重不再整块取 1：按「离肩多低」烘成 0→1 的连续梯度。
+         袖根（y≈0.22）权重 0，钉在肩上不动；越往手掌越大，抬臂时袖子是被
+         带着弯的，不会像一块硬片那样从肩线底下抽出来。梯度只依赖位置，
+         重叠的几个衣袖/手套图层在同一高度拿到同一个值，接缝处也不会错开。 */
       if (ok_ >= 0 && partArm[ok_] > 0) arm[i] = partArm[ok_];
       var mk = ok_ >= 0 ? mode[ok_] : 0;
       if (mk === 1) { w[i] = 1; pin[i] = 1; }
@@ -1283,6 +1327,9 @@
         if (y >= 0.60 || ax >= 0.135) return 'patHead';   // 头顶/颅侧
         return 'pokeFace';                                 // 脸
       }
+      /* 手/袖口垂在腰线以下（y≈0.02~0.10），旧判据把它们划进裙摆，
+         点手只会提裙。先按「够靠外 + 不低于裙摆上沿」把手单独拎出来。 */
+      if (ax >= 0.165 && y >= 0.005) return 'handWave';
       if (y >= b.skirtTop) {                        // 腰到下巴：躯干/手臂
         if (ax >= 0.155) return 'handWave';         // 手臂与手
         return 'chestShy';
@@ -1418,7 +1465,7 @@
         var ul = {};
         ['uTime', 'uTilt', 'uBreath', 'uScale', 'uAspect', 'uCenter', 'uNeck', 'uOff', 'uSway',
          'uSkirt', 'uSkirtAmp', 'uHalf', 'uPremul', 'uBlink', 'uExpr', 'uAMul',
-         'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArmGain']
+         'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArm']
           .forEach(function (nm) { ul[nm] = gl.getUniformLocation(lp, nm); });
         this._litePr = lp;
         this._uLite = ul;
@@ -1545,14 +1592,21 @@
           case 'stretch': out.breath = 0.020 * env; out.body = 0.007 * env; out.offY = 0.004 * env; out.tilt = 0.02 * env; break;
           case 'shake':   out.tilt = 0.045 * s * Math.sin(u * Math.PI * 4) * env; break;
           case 'bounce':  out.offY = 0.012 * s * Math.sin(Math.PI * Math.min(1, u * 2)); out.body = 0.005 * s * env; break;
-          case 'shy':     out.body = 0.007 * s * Math.sin(u * Math.PI * 3) * env; out.tilt = 0.028 * s * env; break;
+          /* 害羞：双手往胸口收（两只手臂都抬一点，情绪才「抱着」自己） */
+          case 'shy':     out.body = 0.007 * s * Math.sin(u * Math.PI * 3) * env; out.tilt = 0.028 * s * env;
+                          if (this._armT == null) {
+                            this._armT = time; this._armDur = a.dur;
+                            this._armPeak = 0.14; this._armLeft = 0.06; this._armWave = 0;
+                          }
+                          break;
           case 'lookL':   out.tilt = 0.02 * s * env; break;
           case 'lookR':   out.tilt = -0.02 * s * env; break;
-          /* 抬右手理一下头发：只借用已有的手臂钟摆增益，不另外做手势图层。
-             峰值比挥手小一半，否则双手一起抡 15px 会像在摊手而不是理头发 */
+          /* 抬手理一下头发：右臂抬到耳侧（0.34 rad ≈ 19°），袖子被带着弯 */
           case 'fixHair': out.tilt = -0.028 * s * env; out.body = 0.004 * env;
-                          if (this._armT == null) { this._armT = time; this._armDur = 1.8; }
-                          this._armPeak = 2.1;
+                          if (this._armT == null) {
+                            this._armT = time; this._armDur = a.dur;
+                            this._armPeak = 0.26; this._armLeft = 0; this._armWave = 0;
+                          }
                           break;
           /* 摸头：低头 + 偏头，像被顺毛；下沉幅度比呼吸大一个量级才看得出来 */
           case 'pat':     out.offY = -0.030 * s * env; out.tilt = 0.090 * s * env;
@@ -1592,24 +1646,28 @@
       shyAct:   { n: 'shy',    expr: 10, dur: 1.5 },
       angry:    { n: 'shake',  expr: 8,  dur: 1.4 },
       wink:     { n: 'tiltL',  expr: 5,  dur: 1.2 },
-      /* 面板动作：arm 表示这段时间把手臂钟摆放大（挥手感），不写就是普通钟摆 */
-      wave:     { n: 'bounce', expr: 5,  dur: 3.2, arm: 3.6 },
+      /* 面板动作：arm = 手势时长（秒），armA = 抬臂角度（弧度），
+         armL = 左臂跟随角，wave = 抬手后摆动 */
+      wave:     { n: 'bounce', expr: 5,  dur: 3.2, arm: 3.2, armA: 0.32, armL: 0.05, wave: 1 },
       nod:      { n: 'nod',    expr: 0,  dur: 1.2 },
       tiltL:    { n: 'tiltL',  expr: 0,  dur: 1.4 },
       tiltR:    { n: 'tiltR',  expr: 0,  dur: 1.4 },
-      cheer:    { n: 'stretch',expr: 5,  dur: 2.8, arm: 3.2 },
+      cheer:    { n: 'stretch',expr: 5,  dur: 2.8, arm: 2.6, armA: 0.30, armL: 0.06 },
       /* 部位点击：命中哪里就演哪一套，表情也跟着换 */
       patHead:  { n: 'pat',     expr: 5,  dur: 1.6, aho: 1.5 },
       pokeFace: { n: 'poke',    expr: 7,  dur: 1.0 },
       hairFlip: { n: 'hairFlip',expr: 5,  dur: 1.5 },
-      handWave: { n: 'bounce',  expr: 5,  dur: 3.2, arm: 3.8 },
+      handWave: { n: 'bounce',  expr: 5,  dur: 3.2, arm: 3.0, armA: 0.34, armL: 0.05, wave: 1 },
       chestShy: { n: 'shy',     expr: 10, dur: 1.8 },
       curtsy:   { n: 'curtsy',  expr: 5,  dur: 2.2 }
     };
     var r = map[name] || map.happy;
     this._act = { name: r.n, expr: r.expr, t0: this._gtime || 0, dur: r.dur, amp: 1.0 };
     this._actT = (this._gtime || 0) + r.dur + 2.0 + Math.random() * 3.0;
-    if (r.arm) { this._armT = this._gtime || 0; this._armDur = r.arm; this._armPeak = 4.2; }
+    if (r.arm) {
+      this._armT = this._gtime || 0; this._armDur = r.arm;
+      this._armPeak = r.armA || 0.50; this._armLeft = r.armL || 0; this._armWave = r.wave ? 1 : 0;
+    }
     /* 呆毛脉冲：给弹簧一个初速度，自然回弹成抖一下 */
     if (r.aho && this.ahoV != null) this.ahoV += r.aho * (Math.random() < 0.5 ? -1 : 1);
     /* 权杖也跟着晃一下：它有自己的弹簧，给初速度比直接改角度更自然 */
@@ -1817,15 +1875,37 @@
     if (this.iX > 0.024) this.iX = 0.024; else if (this.iX < -0.024) this.iX = -0.024;
     if (this.bX > 0.050) this.bX = 0.050; else if (this.bX < -0.050) this.bX = -0.050;
 
-    /* 挥手类动作的手臂增益：把恒定钟摆临时放大，收尾平滑回落到 1 */
-    if (this.armGain == null) this.armGain = 1;
-    var agT = 1;
+    /* 手臂关节角：uArm = (右臂, 左臂)，正 = 向外抬。
+       右臂做手势（挥手/欢呼/整理头发），左臂握着权杖，只给很小的跟随角，
+       这样权杖始终留在手里。弹簧把「抬」和「落」都拉出一点重量感。 */
+    if (this.armAR == null) { this.armAR = 0; this.armVR = 0; this.armAL = 0; this.armVL = 0; }
+    var aRt = 0.020 * Math.sin(time * 0.95) + 0.010 * Math.sin(time * 1.73 + 0.9);
+    var aLt = 0.010 * Math.sin(time * 0.82 + 2.1);
+    var aWave = 0;
     if (this._armT != null) {
       var au = (time - this._armT) / (this._armDur || 2);
       if (au >= 1 || au < 0) this._armT = null;
-      else { var ae = Math.sin(Math.PI * au); agT = 1 + ((this._armPeak || 4.2) - 1) * ae * ae; }
+      else {
+        /* 快抬（26%）— 停住 — 慢落（26%）：抬手比放手快，是真人做手势的节奏 */
+        var ae2 = au < 0.26 ? (1 - Math.cos(Math.PI * au / 0.26)) * 0.5
+                : au < 0.74 ? 1
+                : (1 + Math.cos(Math.PI * (au - 0.74) / 0.26)) * 0.5;
+        aRt += (this._armPeak || 0.50) * ae2;
+        aLt += (this._armLeft || 0) * ae2;
+        /* 挥手：手抬起来之后才摆动，落下时不摆 */
+        if (this._armWave) aWave = 0.080 * Math.sin((time - this._armT) * 8.4) * ae2;
+      }
     }
-    this.armGain += (agT - this.armGain) * Math.min(1, dt * 7);
+    aRt += aWave;
+    var nS2 = adt > 0.0125 ? Math.ceil(adt / 0.0125) : 1, hS2 = adt / nS2;
+    for (var ai3 = 0; ai3 < nS2; ai3++) {
+      this.armVR += ((aRt - this.armAR) * 130 - this.armVR * 17) * hS2;
+      this.armAR += this.armVR * hS2;
+      this.armVL += ((aLt - this.armAL) * 110 - this.armVL * 16) * hS2;
+      this.armAL += this.armVL * hS2;
+    }
+    if (this.armAR > 0.75) this.armAR = 0.75; else if (this.armAR < -0.20) this.armAR = -0.20;
+    if (this.armAL > 0.75) this.armAL = 0.75; else if (this.armAL < -0.20) this.armAL = -0.20;
 
     gl.uniform1f(u.uTime, time);
     /* 头 / 眼 / 身三段协调：头部承担约 7.5° 的转向，眼珠只补剩余偏角；
@@ -1873,7 +1953,7 @@
     gl.uniform1f(u.uBody, this.bodyA || 0);
     gl.uniform1f(u.uHip, b.hip);
     gl.uniform2f(u.uDrag, this.iX || 0, this.bX || 0);
-    gl.uniform1f(u.uArmGain, this.armGain || 1);
+    gl.uniform2f(u.uArm, this.armAR || 0, this.armAL || 0);
     gl.uniform1f(u.uBlink, 0);
     gl.uniform1f(u.uExpr, 0);
 
