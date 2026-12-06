@@ -219,14 +219,14 @@
      ?line=cdn|jsdelivr|github 可强制线路，默认自动依次尝试 ---------- */
   var LINES = [
     { n: '本站', root: '' },
-    { n: 'Cloudflare CDN', root: 'https://testingcf.jsdelivr.net/gh/zjkl0330/Live2D@3c37b2760579f2de13a53d14bf36af256c82579f/' },
+    { n: 'Cloudflare CDN', root: 'https://testingcf.jsdelivr.net/gh/zjkl0330/furina-assets@45ef8422741781a857351d047779a0f6cac1b65a/' },
     { n: 'GitHub Pages', root: 'https://zjkl0330.github.io/Live2D/' },
-    { n: 'jsDelivr', root: 'https://cdn.jsdelivr.net/gh/zjkl0330/Live2D@3c37b2760579f2de13a53d14bf36af256c82579f/' }
+    { n: 'jsDelivr', root: 'https://cdn.jsdelivr.net/gh/zjkl0330/furina-assets@45ef8422741781a857351d047779a0f6cac1b65a/' }
   ];
   /* CDN 缓存穿透版本号：CDN 用 commit SHA 引用（缓存内容永远精确）；发新版后需同步更新 SHA。
      推送新版后 CDN 线路可能还在发旧文件。资源 URL 带上 VER 后，
      新版本号必然 miss 回源拉最新。每次更新 JS 后改一下 VER 即可。 */
-  var VER = 'v20261204a';
+  var VER = 'v20261207a';
   /* 同域（本地部署）与仓库目录各备选一个路径，谁的 furina-mini.js 在就用谁 */
   var CAND = ['furina-mini/furina-mini.js'];
 
