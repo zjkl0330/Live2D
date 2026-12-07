@@ -148,7 +148,7 @@
     '  float armSgn = armR > 0.5 ? 1.0 : -1.0;',
     /* 手臂绕肩关节整体旋转：袖管/袖口/手套必须作为一整块移动，按高度做渐变
        会把互相叠压的手套从袖口里抽出来。肩窝的露白靠小幅角度控制。 */
-    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect, (uNeck.x - 0.010 - uCenter.y) * uScale);',
+    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect * uScale, (uNeck.x - 0.010 - uCenter.y) * uScale);',
     '  vec2 armD = p - armPiv;',
     '  float armAa = armAng * armW * armSgn;',
     '  p = armPiv + vec2(armD.x * cos(armAa) - armD.y * sin(armAa),',
@@ -224,7 +224,7 @@
     '  float armSgn = armR > 0.5 ? 1.0 : -1.0;',
     /* 手臂绕肩关节整体旋转：袖管/袖口/手套必须作为一整块移动，按高度做渐变
        会把互相叠压的手套从袖口里抽出来。肩窝的露白靠小幅角度控制。 */
-    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect, (uNeck.x - 0.010 - uCenter.y) * uScale);',
+    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect * uScale, (uNeck.x - 0.010 - uCenter.y) * uScale);',
     '  vec2 armD = p - armPiv;',
     '  float armAa = armAng * armW * armSgn;',
     '  p = armPiv + vec2(armD.x * cos(armAa) - armD.y * sin(armAa),',
@@ -1092,12 +1092,12 @@
           mode[k] = 0;                              // 不跟头
           /* 关节权重按「这个部件的顶端在哪」给一个整块常数，而不是逐顶点渐变：
              逐顶点渐变会把互相叠压的手套从袖口里抽出来（同一高度不同部件拿到不同值）。
-             整块常数保证每个部件自身是刚体；袖管 0.60、袖口/手套 1.00，
-             两者重叠 27px，抬臂时 0.4×角度的相对位移完全藏在叠压里。
-             袖管只吃六成角，肩窝被拉开的缝隙也压到 1~2px。 */
+             整块常数保证每个部件自身是刚体；袖管 0.82、袖口/手套 1.00。
+             两者角度差从 40% 收到 18%，手套不再从袖口里滑出来；
+             袖根靠近旋转轴，位移本来就小，肩窝仍不会开口。 */
           var wp = (0.19 - pby1[k]) / 0.08;
           wp = wp < 0 ? 0 : (wp > 1 ? 1 : wp);
-          partArm[k] = 0.60 + 0.40 * (wp * wp * (3 - 2 * wp));
+          partArm[k] = 0.82 + 0.18 * (wp * wp * (3 - 2 * wp));
         }
       }
     }
@@ -1648,16 +1648,16 @@
       wink:     { n: 'tiltL',  expr: 5,  dur: 1.2 },
       /* 面板动作：arm = 手势时长（秒），armA = 抬臂角度（弧度），
          armL = 左臂跟随角，wave = 抬手后摆动 */
-      wave:     { n: 'bounce', expr: 5,  dur: 3.2, arm: 3.2, armA: 0.32, armL: 0.05, wave: 1 },
+      wave:     { n: 'bounce', expr: 5,  dur: 2.6, arm: 2.6, armA: 0.30, armL: 0.03, wave: 1 },
       nod:      { n: 'nod',    expr: 0,  dur: 1.2 },
       tiltL:    { n: 'tiltL',  expr: 0,  dur: 1.4 },
       tiltR:    { n: 'tiltR',  expr: 0,  dur: 1.4 },
-      cheer:    { n: 'stretch',expr: 5,  dur: 2.8, arm: 2.6, armA: 0.30, armL: 0.06 },
+      cheer:    { n: 'stretch',expr: 5,  dur: 2.8, arm: 2.6, armA: 0.40, armL: 0.05 },
       /* 部位点击：命中哪里就演哪一套，表情也跟着换 */
       patHead:  { n: 'pat',     expr: 5,  dur: 1.6, aho: 1.5 },
       pokeFace: { n: 'poke',    expr: 7,  dur: 1.0 },
       hairFlip: { n: 'hairFlip',expr: 5,  dur: 1.5 },
-      handWave: { n: 'bounce',  expr: 5,  dur: 3.2, arm: 3.0, armA: 0.34, armL: 0.05, wave: 1 },
+      handWave: { n: 'bounce',  expr: 5,  dur: 2.6, arm: 2.6, armA: 0.30, armL: 0.03, wave: 1 },
       chestShy: { n: 'shy',     expr: 10, dur: 1.8 },
       curtsy:   { n: 'curtsy',  expr: 5,  dur: 2.2 }
     };
@@ -1887,21 +1887,23 @@
       if (au >= 1 || au < 0) this._armT = null;
       else {
         /* 快抬（26%）— 停住 — 慢落（26%）：抬手比放手快，是真人做手势的节奏 */
-        var ae2 = au < 0.26 ? (1 - Math.cos(Math.PI * au / 0.26)) * 0.5
-                : au < 0.74 ? 1
-                : (1 + Math.cos(Math.PI * (au - 0.74) / 0.26)) * 0.5;
+        /* 抬手只用 16%（2.6s 里约 0.42s），停住，最后 20% 落回。
+           原来 26% 让峰值拖到 1 秒之后，点完像没反应。 */
+        var ae2 = au < 0.16 ? (1 - Math.cos(Math.PI * au / 0.16)) * 0.5
+                : au < 0.80 ? 1
+                : (1 + Math.cos(Math.PI * (au - 0.80) / 0.20)) * 0.5;
         aRt += (this._armPeak || 0.50) * ae2;
         aLt += (this._armLeft || 0) * ae2;
         /* 挥手：手抬起来之后才摆动，落下时不摆 */
-        if (this._armWave) aWave = 0.080 * Math.sin((time - this._armT) * 8.4) * ae2;
+        if (this._armWave) aWave = 0.165 * Math.sin((time - this._armT) * 12.5) * ae2;
       }
     }
     aRt += aWave;
     var nS2 = adt > 0.0125 ? Math.ceil(adt / 0.0125) : 1, hS2 = adt / nS2;
     for (var ai3 = 0; ai3 < nS2; ai3++) {
-      this.armVR += ((aRt - this.armAR) * 130 - this.armVR * 17) * hS2;
+      this.armVR += ((aRt - this.armAR) * 175 - this.armVR * 19) * hS2;
       this.armAR += this.armVR * hS2;
-      this.armVL += ((aLt - this.armAL) * 110 - this.armVL * 16) * hS2;
+      this.armVL += ((aLt - this.armAL) * 150 - this.armVL * 21) * hS2;
       this.armAL += this.armVL * hS2;
     }
     if (this.armAR > 0.75) this.armAR = 0.75; else if (this.armAR < -0.20) this.armAR = -0.20;
