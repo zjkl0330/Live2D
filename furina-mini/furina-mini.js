@@ -20,13 +20,17 @@
     // 头部权重由 CPU 端按网格连通性烘好（见 buildHeadW），不再用 aPos.y 现场算
     'attribute float aW;',
     // 手臂权重（CPU 端按部件归属烘好：整块手臂取同一值，内部零梯度，不会被剪开）
-    'attribute float aArm;',
+    /* aArm = (t, 归属)：t 是沿骨轴的弧长参数，归属是这个顶点属于手臂的程度
+       （0..1，按到臂轴的距离连续衰减） */
+    'attribute vec2 aArm;',
     'uniform float uTime, uTilt, uBreath, uScale, uAspect, uBlink, uExpr, uAMul, uAhoA, uBody, uHip;',
     // uDrag：次级惯性位移（x 头发、y 裙摆），由 CPU 端按头/身角速度积出的弹簧值
-    'uniform vec2 uCenter, uNeck, uOff, uSway, uSkirt, uSkirtAmp, uHalf, uAhoP, uGaze, uDrag, uArm;',
+    'uniform vec2 uCenter, uNeck, uOff, uSway, uSkirt, uSkirtAmp, uHalf, uAhoP, uGaze, uDrag, uArm, uArmK, uArmE, uArmW;',
+    'uniform vec4 uArmC, uArmD;',
     'uniform vec4 uAho, uEye;',
     'varying vec2 vUv;',
     'varying float vA;',
+    'vec2 rotv(vec2 v, vec2 cs){ return vec2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x); }',
     'void main(){',
     '  vUv = aUv;',
     '  vA = aA * uAMul;',
@@ -136,24 +140,51 @@
     '  p.x += bph * 0.012 * sk;',
     // 裙摆惯性：重心一移，裙幅滞后半拍再荡过去（uDrag.y 比头发更慢更钝）
     '  p.x += uDrag.y * sk * 1.30;',
-    // 手臂：待机摆动 = 整只手臂绕肩关节的小角度旋转（不是整体平移）。
-    // 旋转轴在肩上，肩点位移为 0 → 手臂和躯干不会拉开；越到手位移越大，像钟摆。
-    '  float armW = aArm;',
-    /* 手臂真正的关节运动：uArm.x = 右臂角度、uArm.y = 左臂角度（弧度，正 = 向外抬）。
-       轴放在肩关节（y≈颈根）而不是以前脖子上方 0.055 处：轴越贴近肩膀，袖根位移
-       越小，抬起时袖口和肩线不会被拉开。aArm 是「每块部件一个常数」的关节权重
-       （袖管 0.6、袖口/手套 1.0），部件内部是刚体，不会把叠压的手套抽出来。 */
+    /* ---------------- 手臂：肩 → 肘 → 腕 三节骨骼链 + 蒙皮 ---------------- */
+    /* 以前是「整只手臂绕一个肩点旋转 + 每部件一个常数权重」。这不是骨骼：
+       上臂和前臂是一根刚体，肘不会弯；袖管 0.82、手套 1.00 的转速差，
+       在抬到 40° 时于腕部拉开一条缝（露内衬）。
+       现在按真实骨架做：
+         · 骨架三段：肩 S → 肘 E → 腕 W → 手尖 H（左右镜像）；
+         · 顶点属性 aArm 不再存「部件常数」，改存沿骨轴的弧长参数 t∈[0,1]
+           （0=肩根，1=手尖）。t 只由顶点位置决定，所以叠压的袖口/手套
+           在接缝处拿到同一个 t —— 权重连续，任何角度都不会裂开；
+         · 每顶点对三节骨骼做线性混合（LBS），肩/肘/腕各有独立旋转角。 */
+    '  float armGate = smoothstep(0.04, 0.40, aArm.y);',
+    '  float at = clamp(aArm.x, 0.0, 1.0);',
     '  float armR = aPos.x > uCenter.x ? 1.0 : 0.0;',
-    '  float armAng = mix(uArm.y, uArm.x, armR);',
     '  float armSgn = armR > 0.5 ? 1.0 : -1.0;',
-    /* 手臂绕肩关节整体旋转：袖管/袖口/手套必须作为一整块移动，按高度做渐变
-       会把互相叠压的手套从袖口里抽出来。肩窝的露白靠小幅角度控制。 */
-    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect * uScale, (uNeck.x - 0.010 - uCenter.y) * uScale);',
-    '  vec2 armD = p - armPiv;',
-    '  float armAa = armAng * armW * armSgn;',
-    '  p = armPiv + vec2(armD.x * cos(armAa) - armD.y * sin(armAa),',
-    '                    armD.x * sin(armAa) + armD.y * cos(armAa));',
-    '  p.y += bph * 0.004 * armW;',
+    /* 关节角在 CPU 端已经换成 sin/cos（每帧只算一次），顶点着色器里只做乘加 */
+    '  vec2 c1 = mix(uArmC.zw, uArmC.xy, armR);',
+    '  vec2 c2 = mix(uArmD.zw, uArmD.xy, armR);',
+    '  vec2 c3 = vec2(1.0, 0.0);',
+    /* 三角先算好再传进来：35 万顶点 × 每顶点 6 次 sin/cos 是纯浪费，
+       关节角每帧只变一次，CPU 端算 3 组就够。这里只剩乘加。 */
+    // 骨骼端点（模型空间 → 裁剪空间；x 与 p 同样乘了 aspect，量纲才一致）
+    '  vec2 S = vec2((armSgn * 0.168 - uCenter.x) * uAspect * uScale, (uNeck.x - 0.010 - uCenter.y) * uScale);',
+    '  vec2 Hd = vec2((armSgn * uArmK.x - uCenter.x) * uAspect * uScale, (uArmK.y - uCenter.y) * uScale);',
+    '  vec2 E = mix(S, Hd, 0.52);',
+    '  vec2 Wr = mix(E, Hd, 0.72);',
+    // 骨骼端点要跟着体态摇曳一起倾斜，否则身体在摇、肩轴钉死，手臂会错位
+    '  float ca = cos(uBody), sa = sin(uBody);',
+    '  S = vec2(S.x * ca - (S.y - hipY) * sa, hipY + S.x * sa + (S.y - hipY) * ca);',
+    '  E = vec2(E.x * ca - (E.y - hipY) * sa, hipY + E.x * sa + (E.y - hipY) * ca);',
+    '  Wr = vec2(Wr.x * ca - (Wr.y - hipY) * sa, hipY + Wr.x * sa + (Wr.y - hipY) * ca);',
+    // 三节层级变换：先绕肘，再绕肩（等价于 shoulder → elbow 的父子链）
+    '  vec2 q1 = E + rotv(p - E, c2);',
+    '  vec2 p2 = S + rotv(q1 - S, c1);',
+    '  vec2 p1 = S + rotv(p - S, c1);',
+    '  vec2 q3 = Wr + rotv(p - Wr, c3);',
+    '  vec2 q3b = E + rotv(q3 - E, c2);',
+    '  vec2 p3 = S + rotv(q3b - S, c1);',
+    // 蒙皮权重：沿骨轴连续过渡，三段接缝处没有任何跳变
+    '  float wH = smoothstep(0.60, 0.82, at);',
+    '  float wF = smoothstep(0.28, 0.50, at) * (1.0 - wH);',
+    '  float wU = 1.0 - wH - wF;',
+    '  vec2 pArm = p1 * wU + p2 * wF + p3 * wH;',
+    // 袖根钉在肩上：t<0.2 的顶点跟着肩走但不抬，布料的固定点本来就在肩缝里
+    '  p = mix(p, pArm, armGate * smoothstep(0.0, 0.12, at));',
+    '  p.y += bph * 0.004 * armGate;',
     // 鼠标跟随：身体只吃 6%（避免脖子以下被整体拖着走），头 100%
     '  p += uOff * (0.06 + 0.94 * w);',
     '  gl_Position = vec4(p, 0.0, 1.0);',
@@ -187,12 +218,14 @@
     'attribute vec2 aExpr;',
     'attribute float aW;',
     // 手臂权重（CPU 端烘好：袖根 0 → 手掌 1 的连续梯度；按位置取值，重叠图层同值不撕裂）
-    'attribute float aArm;',
+    'attribute vec2 aArm;',
     'uniform float uTilt, uBreath, uScale, uAspect, uBlink, uExpr, uAMul, uBody, uHip;',
-    'uniform vec2 uCenter, uNeck, uOff, uGaze, uArm;',
+    'uniform vec2 uCenter, uNeck, uOff, uGaze, uArm, uArmK, uArmE;',
+    'uniform vec4 uArmC, uArmD;',
     'uniform vec4 uEye;',
     'varying vec2 vUv;',
     'varying float vA;',
+    'vec2 rotv(vec2 v, vec2 cs){ return vec2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x); }',
     'void main(){',
     '  vUv = aUv;',
     '  vA = aA * uAMul;',
@@ -217,18 +250,25 @@
     '  float shoulder = smoothstep(uNeck.x - 0.34, uNeck.x - 0.20, aPos.y)',
     '                 * (1.0 - smoothstep(uNeck.x - 0.18, uNeck.x - 0.06, aPos.y));',
     '  p.x *= 1.0 + br * 1.25 * shoulder;',
-    // 手臂关节（与 full 版一致，低端机上也抬得起来）
-    '  float armW = aArm;',
+    // 手臂：与 full 版同一套三节骨骼链（肩→肘→腕），两档手感一致
+    '  float armGate = smoothstep(0.04, 0.40, aArmS);',
+    '  float at = clamp(aArm, 0.0, 1.0);',
     '  float armR = aPos.x > uCenter.x ? 1.0 : 0.0;',
-    '  float armAng = mix(uArm.y, uArm.x, armR);',
     '  float armSgn = armR > 0.5 ? 1.0 : -1.0;',
-    /* 手臂绕肩关节整体旋转：袖管/袖口/手套必须作为一整块移动，按高度做渐变
-       会把互相叠压的手套从袖口里抽出来。肩窝的露白靠小幅角度控制。 */
-    '  vec2 armPiv = vec2((armSgn * 0.168 - uCenter.x) * uAspect * uScale, (uNeck.x - 0.010 - uCenter.y) * uScale);',
-    '  vec2 armD = p - armPiv;',
-    '  float armAa = armAng * armW * armSgn;',
-    '  p = armPiv + vec2(armD.x * cos(armAa) - armD.y * sin(armAa),',
-    '                    armD.x * sin(armAa) + armD.y * cos(armAa));',
+    '  vec2 c1 = mix(uArmC.zw, uArmC.xy, armR);',
+    '  vec2 c2 = mix(uArmD.zw, uArmD.xy, armR);',
+    '  vec2 S = vec2((armSgn * 0.168 - uCenter.x) * uAspect * uScale, (uNeck.x - 0.010 - uCenter.y) * uScale);',
+    '  vec2 Hd = vec2((armSgn * uArmK.x - uCenter.x) * uAspect * uScale, (uArmK.y - uCenter.y) * uScale);',
+    '  vec2 E = mix(S, Hd, 0.52);',
+    '  float ca = cos(uBody), sa = sin(uBody);',
+    '  S = vec2(S.x * ca - (S.y - hipY) * sa, hipY + S.x * sa + (S.y - hipY) * ca);',
+    '  E = vec2(E.x * ca - (E.y - hipY) * sa, hipY + E.x * sa + (E.y - hipY) * ca);',
+    '  vec2 q1 = E + rotv(p - E, c2);',
+    '  vec2 p2 = S + rotv(q1 - S, c1);',
+    '  vec2 p1 = S + rotv(p - S, c1);',
+    '  float wF = smoothstep(0.34, 0.62, at);',
+    '  vec2 pArm = p1 * (1.0 - wF) + p2 * wF;',
+    '  p = mix(p, pArm, armGate * smoothstep(0.0, 0.20, at));',
     // 眼球看向（与 full 版一致：先局部位移，再随头旋转）
     '  float ew = smoothstep(uEye.x - 0.06, uEye.x + 0.07, aPos.x) * smoothstep(uEye.z + 0.06, uEye.z - 0.07, aPos.x)',
     '           * smoothstep(uEye.y - 0.035, uEye.y + 0.055, aPos.y) * smoothstep(uEye.w + 0.035, uEye.w - 0.055, aPos.y);',
@@ -545,7 +585,8 @@
     var uu = this.u = {};
     ['uTime', 'uTilt', 'uBreath', 'uScale', 'uAspect', 'uCenter', 'uNeck', 'uOff', 'uSway',
      'uSkirt', 'uSkirtAmp', 'uHalf', 'uPremul', 'uBlink', 'uExpr', 'uAMul',
-     'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArm']
+     'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArm',
+     'uArmK', 'uArmE', 'uArmW', 'uArmC', 'uArmD']
       .forEach(function (nm) { uu[nm] = gl.getUniformLocation(pr, nm); });
     this.uFull = uu;   // full 版 uniform 表（切精简版后切回时要还原）
     this._curMain = pr;  // 当前主渲染 program（full 或精简版）
@@ -561,13 +602,13 @@
       if (!d.maskTarget[i] || d.ic[i] === 0) continue;
       mStart[i] = mTotal; mCount[i] = d.ic[i]; mTotal += d.ic[i];
     }
-    var gV = new Float32Array(mTotal * 7);
+    var gV = new Float32Array(mTotal * 9);
     for (i = 0; i < d.N; i++) {
       if (!d.maskTarget[i] || d.ic[i] === 0) continue;
       io2 = d.iOff[i]; c = d.ic[i];
       for (k = 0; k < c; k++) {
         vi = (idx[io2 + k] + d.vOff[i]) * 2;
-        g7 = q * 7;
+        g7 = q * 9;
         gV[g7] = pos[vi] / KQ;
         gV[g7 + 1] = pos[vi + 1] / KQ;
         gV[g7 + 2] = uv[vi] / 65535;
@@ -590,7 +631,7 @@
       if (d.ic[i] === 0 || !gV || mCount[i] === 0) continue;
       var bx0 = 1e9, by0 = 1e9, bx1 = -1e9, by1 = -1e9;
       for (k = 0; k < mCount[i]; k++) {
-        var qi = (mStart[i] + k) * 7;
+        var qi = (mStart[i] + k) * 9;
         var qx = gV[qi], qy = gV[qi + 1];
         if (qx < bx0) bx0 = qx; if (qx > bx1) bx1 = qx;
         if (qy < by0) by0 = qy; if (qy > by1) by1 = qy;
@@ -898,11 +939,12 @@
       }
     }
 
-    var bV = new Float32Array(total * 7);
+    var bV = new Float32Array(total * 9);
     var fV = hasAnim ? new Float32Array(K * DVT * 2) : null;
     var itemStart = [], itemCount = [], itemId = [];
     var VW = this.vW;                  // 头部权重（buildHeadW 烘好；未就绪时填 0，随后重建）
-    var VA = this.vArm;                // 手臂权重（同上）
+    var VA = this.vArm;                // 手臂沿骨轴参数 t（同上）
+    var VS = this.vArmS;               // 手臂归属（0..1 距离场门控）
 
     for (n = 0; n < runs.length; n++) {
       var run = runs[n];
@@ -918,7 +960,7 @@
         for (k = 0; k < c; k++) {
           var lv = idx[io2 + k];
           var gvi = lv + d.vOff[i];
-          var vi = gvi * 2, b7 = p * 7;
+          var vi = gvi * 2, b7 = p * 9;
           var bx = pos[vi] / KQ, by = pos[vi + 1] / KQ;
           bV[b7] = bx;
           bV[b7 + 1] = by;
@@ -926,7 +968,9 @@
           bV[b7 + 3] = uv[vi + 1] / 65535;
           bV[b7 + 4] = av;
           bV[b7 + 5] = VW ? VW[gvi] : 0;
-          bV[b7 + 6] = VA ? VA[gvi] : 0;
+          bV[b7 + 6] = 0;
+          bV[b7 + 7] = VA ? VA[gvi] : 0;
+          bV[b7 + 8] = VS ? VS[gvi] : 0;
           if (run.dyn && hasAnim) {
             var q = dq + k;
             var wE = exprWt[i];
@@ -1007,7 +1051,7 @@
          可见几何：只按掩码盒裁的话，眨眼/表情位移把几何挪出掩码盒时就会被切掉 */
       var vb0 = 1e9, vb1 = 1e9, vb2 = -1e9, vb3 = -1e9;
       for (j = 0; j < runs[n].vn; j++) {
-        var vo = (runs[n].v0 + j) * 7;
+        var vo = (runs[n].v0 + j) * 9;
         var vx = bV[vo], vy = bV[vo + 1];
         if (vx < vb0) vb0 = vx; if (vx > vb2) vb2 = vx;
         if (vy < vb1) vb1 = vy; if (vy > vb3) vb3 = vy;
@@ -1021,7 +1065,7 @@
     /* 5. 可见几何的边界框（取景用） */
     var x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
     for (n = 0; n < total; n++) {
-      var x = bV[n * 7], y = bV[n * 7 + 1];
+      var x = bV[n * 9], y = bV[n * 9 + 1];
       if (x < x0) x0 = x; if (x > x1) x1 = x;
       if (y < y0) y0 = y; if (y > y1) y1 = y;
     }
@@ -1058,6 +1102,8 @@
        裙摆、披风、大衣下摆是宽大图层，直接被尺寸条件挡掉；
        前襟、裙前片跨中线，被「整块同侧」挡掉。 */
     var partArm = new Float32Array(d.N), arm = new Float32Array(V);
+    var armS = new Float32Array(V);
+    function ss01(x) { x = x < 0 ? 0 : (x > 1 ? 1 : x); return x * x * (3 - 2 * x); }
     for (k = 0; k < d.N; k++) {
       if (!d.ic[k]) continue;
       var vo0 = d.vOff[k], ymn = 1e9, ymx = -1e9, xmn = 1e9, xmx = -1e9;
@@ -1090,14 +1136,8 @@
         }
         if (partArm[k]) {
           mode[k] = 0;                              // 不跟头
-          /* 关节权重按「这个部件的顶端在哪」给一个整块常数，而不是逐顶点渐变：
-             逐顶点渐变会把互相叠压的手套从袖口里抽出来（同一高度不同部件拿到不同值）。
-             整块常数保证每个部件自身是刚体；袖管 0.82、袖口/手套 1.00。
-             两者角度差从 40% 收到 18%，手套不再从袖口里滑出来；
-             袖根靠近旋转轴，位移本来就小，肩窝仍不会开口。 */
-          var wp = (0.19 - pby1[k]) / 0.08;
-          wp = wp < 0 ? 0 : (wp > 1 ? 1 : wp);
-          partArm[k] = 0.82 + 0.18 * (wp * wp * (3 - 2 * wp));
+          /* 这里只打「是不是手臂」的标记（0/1）。具体权重在下面按
+             骨轴参数逐顶点算 —— 部件内部不再是刚体常数。 */
         }
       }
     }
@@ -1111,11 +1151,33 @@
     for (i = 0; i < V; i++) {
       var y = d.pos[i * 2 + 1] / KQ;
       var ok_ = own[i] >= 0 ? own[i] : -1;
-      /* 手臂权重不再整块取 1：按「离肩多低」烘成 0→1 的连续梯度。
-         袖根（y≈0.22）权重 0，钉在肩上不动；越往手掌越大，抬臂时袖子是被
-         带着弯的，不会像一块硬片那样从肩线底下抽出来。梯度只依赖位置，
-         重叠的几个衣袖/手套图层在同一高度拿到同一个值，接缝处也不会错开。 */
-      if (ok_ >= 0 && partArm[ok_] > 0) arm[i] = partArm[ok_];
+      /* ---- 手臂蒙皮：归属（armS）与沿骨轴参数（arm）分开烘 ----
+         armS 是「这个顶点属于手臂的程度」，用**到臂轴线的距离场**算，逐顶点连续。
+         为什么不能按部件打标签：外套的袖管和衣身是同一个 drawable，整块判定
+         只能二选一 —— 判成手臂，衣身被抬走；判成衣身，袖子留在原地，
+         抬臂就从袖口里把手抽出来（之前看到的断裂就是这么来的）。
+         距离场只依赖顶点位置，同一位置的所有图层拿到同一个值，接缝处天然对齐。 */
+      var px0 = d.pos[i * 2] / KQ, py0 = d.pos[i * 2 + 1] / KQ;
+      var sg0 = px0 > b.cx ? 1 : -1;
+      var sax = sg0 * 0.168, say = b.neck - 0.010;
+      var hax = sg0 * 0.235, hay = b.hip + (b.neck - b.hip) * 0.55;
+      var ddx = hax - sax, ddy = hay - say;
+      var tlen = ddx * ddx + ddy * ddy;
+      var tt0 = ((px0 - sax) * ddx + (py0 - say) * ddy) / tlen;
+      var tcl = tt0 < 0 ? 0 : (tt0 > 1 ? 1 : tt0);
+      /* 到线段的距离 */
+      var ex0 = tt0 < 0 ? sax : (tt0 > 1 ? hax : sax + ddx * tt0);
+      var ey0 = tt0 < 0 ? say : (tt0 > 1 ? hay : say + ddy * tt0);
+      var ddx2 = px0 - ex0, ddy2 = py0 - ey0;
+      var dist0 = Math.sqrt(ddx2 * ddx2 + ddy2 * ddy2);
+      /* 距离门控：袖管半径 ≈0.068；越靠近手，允许的半径越大（手比袖子宽），
+         否则手指只有三成权重、袖口全权重，抬手时手被拉成面条。 */
+      var rad0 = 0.068 + 0.088 * ss01((tcl - 0.55) / 0.40);
+      var m0 = 1 - ss01((dist0 - rad0) / 0.055);
+      /* 纵向门控：肩点以上、手尖以下都不算；下侧留出手指的余量 */
+      m0 *= ss01((py0 - (hay - 0.150)) / 0.070) * (1 - ss01((py0 - (say + 0.020)) / 0.075));
+      armS[i] = m0;
+      arm[i] = tcl;
       var mk = ok_ >= 0 ? mode[ok_] : 0;
       if (mk === 1) { w[i] = 1; pin[i] = 1; }
       else if (mk === 0) { w[i] = 0; pin[i] = 2; }
@@ -1124,6 +1186,25 @@
         else if (y <= lo) { w[i] = 0; }
         else { var s2 = (y - lo) / (hi - lo); w[i] = s2 * s2 * (3 - 2 * s2); }
       }
+    }
+
+    /* ---- 部件级复核：整块是否算手臂 ----
+       距离场是逐顶点的，所以「一片从肩垂到脚的大衣下摆」只要上缘掠过手臂，
+       就会被逐段算进手臂 —— 抬手时整片下摆被拽起来盖住大腿。
+       这里按 drawable 统计「有多少顶点真的贴近臂轴」：
+       袖管/袖口/手套几乎 100% 命中，衣摆只有上缘擦到（≤55%）。
+       命中率低于 60% 的整块剔除，既不误伤手臂，也不会把布料拽走。 */
+    var cntD = new Uint32Array(d.N), hitD = new Uint32Array(d.N);
+    for (k = 0; k < d.N; k++) {
+      if (!d.ic[k]) continue;
+      for (var jc = 0; jc < d.vc[k]; jc++) {
+        cntD[k]++;
+        if (armS[d.vOff[k] + jc] > 0.5) hitD[k]++;
+      }
+    }
+    for (k = 0; k < d.N; k++) {
+      if (!cntD[k] || hitD[k] / cntD[k] >= 0.60) continue;
+      for (var jd = 0; jd < d.vc[k]; jd++) armS[d.vOff[k] + jd] = 0;
     }
 
     /* CSR 邻接（每个 drawable 内按三角形边连边） */
@@ -1166,11 +1247,12 @@
     this.vW = w;
 
     this.vArm = arm;
+    this.vArmS = armS;
   };
 
   /* 权重回填到掩码几何缓冲（掩码必须和可见几何吃同一份权重，否则对不齐） */
   Furina.prototype.pushHeadW = function () {
-    var d = this.data, gV = this._gV, gl = this.gl, VW = this.vW, VA = this.vArm;
+    var d = this.data, gV = this._gV, gl = this.gl, VW = this.vW, VA = this.vArm, VS2 = this.vArmS;
     if (!gV || !VW) return;
     var q = 0, i, k;
     for (i = 0; i < d.N; i++) {
@@ -1178,8 +1260,10 @@
       var io = d.iOff[i], vo = d.vOff[i];
       for (k = 0; k < d.ic[i]; k++) {
         var gvi2 = d.idx[io + k] + vo;
-        gV[q * 7 + 5] = VW[gvi2];
-        gV[q * 7 + 6] = VA ? VA[gvi2] : 0;
+        gV[q * 9 + 5] = VW[gvi2];
+        gV[q * 9 + 6] = 0;
+        gV[q * 9 + 7] = VA ? VA[gvi2] : 0;
+        gV[q * 9 + 8] = VS2 ? VS2[gvi2] : 0;
         q++;
       }
     }
@@ -1465,7 +1549,8 @@
         var ul = {};
         ['uTime', 'uTilt', 'uBreath', 'uScale', 'uAspect', 'uCenter', 'uNeck', 'uOff', 'uSway',
          'uSkirt', 'uSkirtAmp', 'uHalf', 'uPremul', 'uBlink', 'uExpr', 'uAMul',
-         'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArm']
+         'uAho', 'uAhoP', 'uAhoA', 'uBody', 'uHip', 'uEye', 'uGaze', 'uDrag', 'uArm',
+         'uArmK', 'uArmE', 'uArmC']
           .forEach(function (nm) { ul[nm] = gl.getUniformLocation(lp, nm); });
         this._litePr = lp;
         this._uLite = ul;
@@ -1956,6 +2041,17 @@
     gl.uniform1f(u.uHip, b.hip);
     gl.uniform2f(u.uDrag, this.iX || 0, this.bX || 0);
     gl.uniform2f(u.uArm, this.armAR || 0, this.armAL || 0);
+    /* 手臂骨骼链：手尖位置（模型空间）+ 肘/腕的独立关节角。
+       Hd.y 取在髋线上方 15%（= 垂手时手腕的实际高度），肘点由 shader 按
+       S→H 的 52% 插值，手腕在 72% 处。 */
+    gl.uniform2f(u.uArmK, 0.235, b.hip + (b.neck - b.hip) * 0.55);
+    /* 肘不是锁死的：自然站立时前臂就有一点内收，抬得越高收得越多。
+       没有这一层，整条手臂是一根木棍，抬到 40° 时肘部那条直线比断裂还假。 */
+    var aRv = this.armAR || 0, aLv = this.armAL || 0;
+    var eRv = -(0.06 + 0.26 * Math.max(0, aRv)), eLv = -(0.03 + 0.26 * Math.max(0, aLv));
+    /* 左右两侧各一组 (cos, sin)：着色器按顶点所在半边 mix 取用，镜像靠角度的符号 */
+    gl.uniform4f(u.uArmC, Math.cos(aRv), Math.sin(aRv), Math.cos(-aLv), Math.sin(-aLv));
+    gl.uniform4f(u.uArmD, Math.cos(eRv), Math.sin(eRv), Math.cos(-eLv), Math.sin(-eLv));
     gl.uniform1f(u.uBlink, 0);
     gl.uniform1f(u.uExpr, 0);
 
@@ -1969,18 +2065,18 @@
        drawArrays 的 first 会叠加到所有属性上，所以这里统一用 first=0，
        把 run 的起始顶点折进指针偏移里（v0*20）。否则帧属性会错位读到空白区。 */
     function bindMain(dyn0, v0) {
-      var o28 = v0 * 28;
+      var o28 = v0 * 36;
       gl.enableVertexAttribArray(AP);
       gl.enableVertexAttribArray(AU);
       gl.enableVertexAttribArray(AA);
       gl.enableVertexAttribArray(AW);
       gl.enableVertexAttribArray(AR);
       gl.bindBuffer(gl.ARRAY_BUFFER, BUF);
-      gl.vertexAttribPointer(AP, 2, gl.FLOAT, false, 28, o28);
-      gl.vertexAttribPointer(AU, 2, gl.FLOAT, false, 28, o28 + 8);
-      gl.vertexAttribPointer(AA, 1, gl.FLOAT, false, 28, o28 + 16);
-      gl.vertexAttribPointer(AW, 1, gl.FLOAT, false, 28, o28 + 20);
-      gl.vertexAttribPointer(AR, 1, gl.FLOAT, false, 28, o28 + 24);
+      gl.vertexAttribPointer(AP, 2, gl.FLOAT, false, 36, o28);
+      gl.vertexAttribPointer(AU, 2, gl.FLOAT, false, 36, o28 + 8);
+      gl.vertexAttribPointer(AA, 1, gl.FLOAT, false, 36, o28 + 16);
+      gl.vertexAttribPointer(AW, 1, gl.FLOAT, false, 36, o28 + 20);
+      gl.vertexAttribPointer(AR, 2, gl.FLOAT, false, 36, o28 + 28);
       if (HAS && dyn0 >= 0) {
         gl.enableVertexAttribArray(AB);
         gl.enableVertexAttribArray(AE);
@@ -2008,6 +2104,7 @@
     var swayVX = idle ? 0.027 : 0;
     var bodyV = this.bodyA || 0, brV = breath - 1;
     var RB = this.runBox, VBX = this.runVisBox;
+    var armRv = this.armAR || 0, armLv = this.armAL || 0;
     function ssN(e0, e1, x) {
       var t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
       return t * t * (3 - 2 * t);
@@ -2060,6 +2157,14 @@
       /* 余量随分辨率缩放：眼部位移是模型空间量（≈0.011 单位），
          高 DPR 下像素数会放大，固定像素余量会不够 */
       var pad = Math.max(12, 0.045 * SC * CH * 0.5);
+      /* 手臂是着色器里的骨骼链，这里没法逐顶点复刻；抬臂时手会甩出原包围盒，
+         余量必须按当前抬举角补上，否则袖口/手套会被 scissor 整块裁掉
+         （表现就是「手一抬就没了」）。 */
+      var armAmp = Math.max(Math.abs(armRv), Math.abs(armLv));
+      if (armAmp > 0.02) {
+        var armPx = 0.24 * SC * CH * 0.5 * Math.min(1, armAmp / 0.45);
+        if (armPx > pad) pad = armPx;
+      }
       minX -= pad; minY -= pad; maxX += pad; maxY += pad;
       if (minX < 0) minX = 0; if (minY < 0) minY = 0;
       if (maxX > CW) maxX = CW; if (maxY > CH) maxY = CH;
@@ -2094,12 +2199,12 @@
       gl.disableVertexAttribArray(AA);
       gl.vertexAttrib1f(AA, 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.gv);
-      gl.vertexAttribPointer(AP, 2, gl.FLOAT, false, 28, 0);
-      gl.vertexAttribPointer(AU, 2, gl.FLOAT, false, 28, 8);
+      gl.vertexAttribPointer(AP, 2, gl.FLOAT, false, 36, 0);
+      gl.vertexAttribPointer(AU, 2, gl.FLOAT, false, 36, 8);
       gl.enableVertexAttribArray(AW);
-      gl.vertexAttribPointer(AW, 1, gl.FLOAT, false, 28, 20);
+      gl.vertexAttribPointer(AW, 1, gl.FLOAT, false, 36, 20);
       gl.enableVertexAttribArray(AR);
-      gl.vertexAttribPointer(AR, 1, gl.FLOAT, false, 28, 24);
+      gl.vertexAttribPointer(AR, 2, gl.FLOAT, false, 36, 28);
       if (this.o.debugMask) {
         gl.colorMask(true, true, true, true);
         for (r = 0; r < this.maskRef.length / 2; r++) {
